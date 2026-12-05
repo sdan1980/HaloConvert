@@ -907,7 +907,7 @@ private final class PDFVectorGeometryScanner {
     private var pendingRects: [CGRect] = []
     private var resourcesStack: [CGPDFDictionaryRef] = []
     private var contentStreamStack: [CGPDFContentStreamRef] = []
-    private var activeFormStreams: Set<OpaquePointer> = []
+    private var activeFormStreams: Set<CGPDFStreamRef> = []
     private var result = ScanResult()
 
     private init(pdfToVisual: CGAffineTransform) {
@@ -1240,9 +1240,8 @@ private final class PDFVectorGeometryScanner {
         guard CGPDFDictionaryGetName(formDict, "Subtype", &subtype),
               let sub = subtype, String(cString: sub) == "Form" else { return }
 
-        let streamKey: OpaquePointer = formStream
-        guard activeFormStreams.insert(streamKey).inserted else { return }
-        defer { activeFormStreams.remove(streamKey) }
+        guard activeFormStreams.insert(formStream).inserted else { return }
+        defer { activeFormStreams.remove(formStream) }
 
         let savedState = state
         let savedStackDepth = stateStack.count
