@@ -1,0 +1,12 @@
+.DS_Store
+.build/
+.swiftpm/
+build/
+dist/
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+xcuserdata/
+*.app
+*.dmg
+GEMINI.md

@@ -1,0 +1,3 @@
+"CFBundleName" = "HaloConvert";
+"CFBundleDisplayName" = "HaloConvert";
+"NSAppleEventsUsageDescription" = "HaloConvert 需要与 Finder 及已安装的办公软件通信，用于读取圈选的多个文件并在需要时执行高保真 Word/PDF 转换。";

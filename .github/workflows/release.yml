@@ -1,0 +1,97 @@
+name: Release Universal macOS DMG
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.0.0)"
+        required: true
+        default: "1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve Version
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+          else
+            VERSION="${{ github.event.inputs.version }}"
+            TAG="v${VERSION}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Run Swift Unit Tests
+        run: swift test
+
+      - name: Build Universal macOS App (arm64 + x86_64)
+        env:
+          UNIVERSAL_BUILD: "1"
+          APP_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          chmod +x scripts/build_app.sh scripts/build_dmg.sh
+          ./scripts/build_app.sh
+          lipo -info dist/HaloConvert.app/Contents/MacOS/HaloConvert
+
+      - name: Package Universal DMG & Checksum
+        env:
+          APP_VERSION: ${{ steps.ver.outputs.version }}
+          ARCH_LABEL: "universal"
+        run: |
+          ./scripts/build_dmg.sh
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: "HaloConvert ${{ steps.ver.outputs.tag }} · Universal macOS (Apple Silicon & Intel)"
+          generate_release_notes: true
+          files: |
+            dist/HaloConvert-${{ steps.ver.outputs.version }}-macOS-universal.dmg
+            dist/HaloConvert-${{ steps.ver.outputs.version }}-macOS-universal.dmg.sha256
+          body: |
+            ## HaloConvert ${{ steps.ver.outputs.tag }} (Universal: Apple Silicon & Intel)
+
+            ### English
+            A lightweight (~2.6 MB), 100% native macOS menu-bar radial file converter, 3-layer PDF watermark cleaner, and streaming file checksum utility — pure Swift/SwiftUI/AppKit, zero Python dependencies, completely offline.
+
+            #### Key Highlights
+            - **Radial Halo + Concentric Info Ring**: Summon via `⌥ Option + Click` in Finder/Desktop (or drop files onto the menu bar icon) without stealing focus. Center hub displays real icons/thumbnails with a zero-occlusion outer info halo on Ring 2's track.
+            - **All-in-One Local Conversions**: Images (JPG/PNG/WebP/HEIC/BMP/ICO/PDF/Long Stitch), PDF (full-color image export, compression, Vision OCR, merge, 3-layer vector+raster watermark removal), Documents (Word ↔ PDF with clean-final Track Changes handling, Markdown), Video/Audio (native AVFoundation + optional VideoToolbox-accelerated FFmpeg), and streaming MD5/SHA-1/SHA-256/SHA-512 Checksum Verifier.
+            - **Live Bilingual UI**: Instant switching between English and Simplified Chinese without restart.
+
+            #### Installation
+            1. Download `HaloConvert-${{ steps.ver.outputs.version }}-macOS-universal.dmg` and drag **HaloConvert.app** into **Applications**.
+            2. Verify checksum (optional): `shasum -a 256 -c HaloConvert-${{ steps.ver.outputs.version }}-macOS-universal.dmg.sha256`.
+            3. **First Launch (Unsigned Open-Source Build)**: Right-click **HaloConvert.app** → **Open**, or run:
+               ```bash
+               xattr -cr /Applications/HaloConvert.app
+               ```
+
+            ---
+
+            ### 简体中文
+            仅约 **2.6 MB** 的纯原生 macOS 菜单栏径向光环文件转换、三层智能去水印与流式校验值工具——纯 Swift/SwiftUI/AppKit，零 Python 依赖，100% 本地离线运行。
+
+            #### 核心亮点
+            - **多级毛玻璃光环 + 外圈同心信息光环**：在 Finder/桌面按 `⌥ Option + 左键单击`（或直接拖文件至菜单栏图标）零焦点抢占呼出；圆心展示真实图标/缩略图，第一环外侧同心轨道浮出单文件弧带/多选分段弧块，零遮挡功能区。
+            - **全能离线转换与工具**：图片互转/拼长图/转 PDF、PDF 全彩出图/防变大压缩/Vision OCR 提字/合并/三层矢量+图像智能去水印、Word ↔ PDF（自动输出无修订灰栏的干净定稿，不动原文件）、Markdown 全套转换、音视频（原生 + 可选 VideoToolbox 硬件加速 FFmpeg），以及任意单文件 MD5/SHA-1/SHA-256/SHA-512 置顶校验比对。
+            - **中英实时热切换**：原生 Apple macOS HIG 视觉，支持跟随系统 / 简体中文 / English 免重启切换。
+
+            #### 安装与首次打开
+            1. 下载 `HaloConvert-${{ steps.ver.outputs.version }}-macOS-universal.dmg` 并将 **HaloConvert.app** 拖入「应用程序」。
+            2. 可选完整性校验：`shasum -a 256 -c HaloConvert-${{ steps.ver.outputs.version }}-macOS-universal.dmg.sha256`。
+            3. **首次打开（开源未公证构建）**：若 macOS 拦截提示“无法验证开发者”，请右键点击 **HaloConvert.app** 选择「打开」，或在终端运行上方 `xattr -cr /Applications/HaloConvert.app` 放行。

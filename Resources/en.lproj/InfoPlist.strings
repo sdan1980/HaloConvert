@@ -1,0 +1,3 @@
+"CFBundleName" = "HaloConvert";
+"CFBundleDisplayName" = "HaloConvert";
+"NSAppleEventsUsageDescription" = "HaloConvert communicates with Finder and installed Office apps to read multi-selected files and perform high-fidelity Word/PDF conversions when enabled.";
