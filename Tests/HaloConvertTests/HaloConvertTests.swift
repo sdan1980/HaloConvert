@@ -4,7 +4,7 @@ import CoreGraphics
 import ImageIO
 import PDFKit
 import HaloCore
-import HaloConverters
+@testable import HaloConverters
 import HaloEventMonitor
 import HaloRadialUI
 
