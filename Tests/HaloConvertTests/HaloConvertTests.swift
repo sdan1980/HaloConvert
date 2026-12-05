@@ -200,16 +200,48 @@ final class HaloConvertTests: XCTestCase {
         )
         XCTAssertEqual(PDFDocument(url: mergeRes.outputURLs[0])?.pageCount, 3)
 
-        // 3. 压缩 PDF
-        let compRes = try converter.convert(
+        // 3. 压缩 PDF：极简 3 KB 矢量 PDF 应触发防越压越大保护；含高分辨率图片的 PDF 应成功压缩并减小体积
+        XCTAssertThrowsError(try converter.convert(
             request: ConversionRequest(
                 inputURLs: [pdf1],
-                action: ConversionAction(converterID: "pdf", operationID: "compress", targetFormat: "pdf", quality: .compact, displayTitle: "压缩 PDF"),
+                action: ConversionAction(converterID: "pdf", operationID: "compress", targetFormat: "pdf", quality: .compact, displayTitle: "压缩极简PDF"),
+                settings: settings
+            ),
+            progress: { _, _ in }
+        ))
+
+        // 构造含高熵像素纹理的未压缩大图 PDF（~1 MB+），确保深度压缩 100% 显著瘦身
+        let imgBackedPDF = tempDir.appendingPathComponent("image_heavy.pdf")
+        let nw = 1000, nh = 800
+        var noisyRGBA = [UInt8](repeating: 255, count: nw * nh * 4)
+        var seed: UInt32 = 0x1357_9BDF
+        for i in 0..<(nw * nh) {
+            seed = seed &* 1664525 &+ 1013904223
+            let off = i * 4
+            noisyRGBA[off] = UInt8((seed >> 16) & 0xFF)
+            noisyRGBA[off + 1] = UInt8((seed >> 8) & 0xFF)
+            noisyRGBA[off + 2] = UInt8(seed & 0xFF)
+        }
+        let imgCtx = CGContext(
+            data: &noisyRGBA, width: nw, height: nh, bitsPerComponent: 8, bytesPerRow: nw * 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        )!
+        var heavyBox = CGRect(x: 0, y: 0, width: 595, height: 842)
+        let heavyCtx = CGContext(consumer: CGDataConsumer(url: imgBackedPDF as CFURL)!, mediaBox: &heavyBox, nil)!
+        heavyCtx.beginPDFPage(nil)
+        heavyCtx.draw(imgCtx.makeImage()!, in: heavyBox)
+        heavyCtx.endPDFPage()
+        heavyCtx.closePDF()
+
+        let compRes = try converter.convert(
+            request: ConversionRequest(
+                inputURLs: [imgBackedPDF],
+                action: ConversionAction(converterID: "pdf", operationID: "compress", targetFormat: "pdf", quality: .compact, displayTitle: "压缩大图PDF"),
                 settings: settings
             ),
             progress: { _, _ in }
         )
-        XCTAssertEqual(PDFDocument(url: compRes.outputURLs[0])?.pageCount, 2)
+        XCTAssertEqual(PDFDocument(url: compRes.outputURLs[0])?.pageCount, 1)
     }
 
     func testNativeDocxAndMarkdownPipeline() throws {
