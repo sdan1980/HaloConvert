@@ -7,7 +7,6 @@ import HaloCore
 /// - 1 MB 固定内存块流式读取，计算几十 GB 大文件内存依然恒定极低，支持实时进度与毫秒级取消
 public final class ChecksumConverter: FileConverter {
     public let converterID = "checksum"
-    public let displayName = "文件校验值模块"
 
     public init() {}
 

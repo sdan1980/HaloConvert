@@ -59,6 +59,22 @@ public final class RadialMenuViewModel: ObservableObject {
         public let isThumbnail: Bool
     }
 
+    fileprivate struct CurvedGlyph {
+        let text: String
+        let angleDeg: Double
+        let isSecondary: Bool
+    }
+
+    fileprivate struct SingleFileArcLayout {
+        let startAngle: Double
+        let endAngle: Double
+        let iconAngleDeg: Double
+        let glyphs: [CurvedGlyph]
+    }
+
+    fileprivate static let infoHaloInnerRadius: CGFloat = 102
+    fileprivate static let singleFileInfoArcThickness: CGFloat = 34
+
     @Published public var inputURLs: [URL] = []
     @Published public var rootNodes: [ConversionNode] = []
     @Published public var hubSummary: HubSummary = HubSummary(badge: "FILE", title: "", subtitle: "", accentHex: "#64748b")
@@ -68,6 +84,8 @@ public final class RadialMenuViewModel: ObservableObject {
     @Published public var selectedRing1Index: Int? = nil
     @Published public var selectedRing2Index: Int? = nil
     @Published public var appeared: Bool = false
+
+    fileprivate private(set) var cachedSingleFileArcLayout: SingleFileArcLayout? = nil
 
     public var enableHaptics: Bool = true
     public var onSelectAction: ((ConversionAction) -> Void)?
@@ -97,32 +115,13 @@ public final class RadialMenuViewModel: ObservableObject {
         self.totalFileCount = validFiles.count
         // 超大批量多选（> 20 个文件）时先秒出占位摘要，将跨目录/NAS 的 stat 总大小聚合放到后台异步回填，避免阻塞主线程
         if validFiles.count > 20 {
-            let kind = FileClassifier.classify(urls: validFiles)
-            let quickSummary: HubSummary
-            switch kind {
-            case .multipleImages:
-                quickSummary = HubSummary(
-                    badge: "×\(validFiles.count)",
-                    title: L10n.plural(validFiles.count, zh: "\(validFiles.count) 张图片", enSingular: "1 Image", enPlural: "\(validFiles.count) Images"),
-                    subtitle: L10n.t("批量 / 合并", "Batch / Merge"),
-                    accentHex: "#0ea5e9"
-                )
-            case .multiplePDFs:
-                quickSummary = HubSummary(
-                    badge: "×\(validFiles.count)",
-                    title: L10n.plural(validFiles.count, zh: "\(validFiles.count) 份 PDF", enSingular: "1 PDF", enPlural: "\(validFiles.count) PDFs"),
-                    subtitle: L10n.t("合并文档", "Merge PDFs"),
-                    accentHex: "#ef4444"
-                )
-            default:
-                quickSummary = HubSummary(
-                    badge: "×\(validFiles.count)",
-                    title: L10n.plural(validFiles.count, zh: "\(validFiles.count) 个文件", enSingular: "1 File", enPlural: "\(validFiles.count) Files"),
-                    subtitle: L10n.t("计算大小中…", "Calculating…"),
-                    accentHex: "#64748b"
-                )
-            }
-            self.hubSummary = quickSummary
+            let quick = FileClassifier.hubSummary(for: validFiles, includeSize: false)
+            self.hubSummary = HubSummary(
+                badge: quick.badge,
+                title: quick.title,
+                subtitle: quick.subtitle,
+                accentHex: quick.accentHex
+            )
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let totalSize = FileClassifier.formattedTotalSize(urls: validFiles)
                 guard !totalSize.isEmpty else { return }
@@ -159,6 +158,17 @@ public final class RadialMenuViewModel: ObservableObject {
                 icon: sysIcon,
                 isThumbnail: false
             )
+        }
+        // 单文件时仅在会话配置阶段预计算一次弯弧字形排布，彻底避免悬停/切环重绘期间重复调用 NSString 测量
+        if validFiles.count == 1, let firstItem = self.hubItems.first {
+            let midRadius = Self.infoHaloInnerRadius + Self.singleFileInfoArcThickness * 0.5
+            self.cachedSingleFileArcLayout = SingleFileInfoArcView.computeLayout(
+                name: firstItem.name,
+                sizeText: firstItem.sizeText,
+                midRadius: midRadius
+            )
+        } else {
+            self.cachedSingleFileArcLayout = nil
         }
 
         // 异步为前 3 个图片文件生成 96px 轻量 EXIF 正向真实缩略图
@@ -314,10 +324,11 @@ public struct RadialMenuView: View {
             if viewModel.totalFileCount > 0 {
                 CenterInfoHaloView(
                     center: center,
-                    innerRadius: r2In,
+                    innerRadius: RadialMenuViewModel.infoHaloInnerRadius,
                     summary: summary,
                     items: viewModel.hubItems,
                     totalFileCount: viewModel.totalFileCount,
+                    singleFileArcLayout: viewModel.cachedSingleFileArcLayout,
                     colorScheme: colorScheme
                 )
                 .scaleEffect(viewModel.isCenterHovered ? 1.0 : 0.94)
@@ -519,6 +530,49 @@ public struct RadialMenuView: View {
     }
 }
 
+// MARK: - 复用毛玻璃底座（花瓣 / 中心锚点 / 信息光环共享同一套质感与高光描边）
+
+private struct GlassSurface<S: Shape>: View {
+    let shape: S
+    let colorScheme: ColorScheme
+    let tint: Color
+    let specularOpacity: Double
+    let strokeColor: Color
+    let strokeWidth: CGFloat
+    let shadowOpacity: Double
+    let shadowRadius: CGFloat
+    let shadowY: CGFloat
+
+    var body: some View {
+        VisualEffectView(
+            material: colorScheme == .dark ? .hudWindow : .popover,
+            blendingMode: .behindWindow,
+            state: .active
+        )
+        .overlay(tint)
+        .overlay(
+            LinearGradient(
+                gradient: Gradient(colors: [
+                    Color.white.opacity(specularOpacity),
+                    Color.clear
+                ]),
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
+        .clipShape(shape)
+        .overlay(
+            shape.stroke(strokeColor, lineWidth: strokeWidth)
+        )
+        .shadow(
+            color: Color.black.opacity(shadowOpacity),
+            radius: shadowRadius,
+            x: 0,
+            y: shadowY
+        )
+    }
+}
+
 // MARK: - 单个圆角毛玻璃花瓣扇区组件
 
 private struct SectorPetalView: View {
@@ -553,22 +607,16 @@ private struct SectorPetalView: View {
         )
 
         ZStack {
-            VisualEffectView(
-                material: colorScheme == .dark ? .hudWindow : .popover,
-                blendingMode: .behindWindow,
-                state: .active
-            )
-            .overlay(tintOverlay)
-            .overlay(specularHighlightOverlay)
-            .clipShape(shape)
-            .overlay(
-                shape.stroke(outerOutlineColor, lineWidth: isSelected ? 1.25 : 0.75)
-            )
-            .shadow(
-                color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.14),
-                radius: isHovering ? 9 : 6,
-                x: 0,
-                y: isHovering ? 4 : 2.5
+            GlassSurface(
+                shape: shape,
+                colorScheme: colorScheme,
+                tint: tintOverlay,
+                specularOpacity: isSelected ? 0.22 : (colorScheme == .dark ? 0.08 : 0.26),
+                strokeColor: outerOutlineColor,
+                strokeWidth: isSelected ? 1.25 : 0.75,
+                shadowOpacity: colorScheme == .dark ? 0.36 : 0.14,
+                shadowRadius: isHovering ? 9 : 6,
+                shadowY: isHovering ? 4 : 2.5
             )
 
             VStack(spacing: 1.5) {
@@ -624,17 +672,6 @@ private struct SectorPetalView: View {
         return colorScheme == .dark ? Color.black.opacity(0.24) : Color.white.opacity(0.32)
     }
 
-    private var specularHighlightOverlay: LinearGradient {
-        LinearGradient(
-            gradient: Gradient(colors: [
-                Color.white.opacity(isSelected ? 0.22 : (colorScheme == .dark ? 0.08 : 0.26)),
-                Color.clear
-            ]),
-            startPoint: .top,
-            endPoint: .bottom
-        )
-    }
-
     private var outerOutlineColor: Color {
         if isSelected {
             return Color.white.opacity(0.55)
@@ -669,38 +706,24 @@ private struct CenterHubView: View {
 
     var body: some View {
         ZStack {
-            VisualEffectView(
-                material: colorScheme == .dark ? .hudWindow : .popover,
-                blendingMode: .behindWindow,
-                state: .active
-            )
-            .overlay(colorScheme == .dark ? Color.black.opacity(0.28) : Color.white.opacity(0.46))
-            .overlay(
-                LinearGradient(
-                    gradient: Gradient(colors: [
-                        Color.white.opacity(colorScheme == .dark ? 0.10 : 0.34),
-                        Color.clear
-                    ]),
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
-            .clipShape(Circle())
-            .overlay(
-                Circle()
-                    .stroke(
-                        isHovered
-                            ? Color.accentColor.opacity(colorScheme == .dark ? 0.65 : 0.48)
-                            : (colorScheme == .dark ? Color.white.opacity(0.24) : Color.black.opacity(0.12)),
-                        lineWidth: isHovered ? 1.15 : 0.85
-                    )
+            GlassSurface(
+                shape: Circle(),
+                colorScheme: colorScheme,
+                tint: colorScheme == .dark ? Color.black.opacity(0.28) : Color.white.opacity(0.46),
+                specularOpacity: colorScheme == .dark ? 0.10 : 0.34,
+                strokeColor: isHovered
+                    ? Color.accentColor.opacity(colorScheme == .dark ? 0.65 : 0.48)
+                    : (colorScheme == .dark ? Color.white.opacity(0.24) : Color.black.opacity(0.12)),
+                strokeWidth: isHovered ? 1.15 : 0.85,
+                shadowOpacity: colorScheme == .dark ? 0.38 : 0.16,
+                shadowRadius: 10,
+                shadowY: 4
             )
             .overlay(
                 Circle()
                     .inset(by: 1.0)
                     .stroke(colorScheme == .dark ? Color.white.opacity(0.08) : Color.white.opacity(0.82), lineWidth: 0.75)
             )
-            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.38 : 0.16), radius: 10, x: 0, y: 4)
 
             VStack(spacing: 2.5) {
                 if totalFileCount > 1 {
@@ -839,6 +862,7 @@ private struct CenterInfoHaloView: View {
     let summary: RadialMenuViewModel.HubSummary
     let items: [RadialMenuViewModel.HubFileItem]
     let totalFileCount: Int
+    let singleFileArcLayout: RadialMenuViewModel.SingleFileArcLayout?
     let colorScheme: ColorScheme
 
     var body: some View {
@@ -847,8 +871,9 @@ private struct CenterInfoHaloView: View {
                 SingleFileInfoArcView(
                     center: center,
                     innerRadius: innerRadius,
-                    outerRadius: innerRadius + 34,
+                    outerRadius: innerRadius + RadialMenuViewModel.singleFileInfoArcThickness,
                     item: first,
+                    precomputedLayout: singleFileArcLayout,
                     colorScheme: colorScheme
                 )
             } else {
@@ -867,29 +892,17 @@ private struct CenterInfoHaloView: View {
 }
 
 private struct SingleFileInfoArcView: View {
-    private struct CurvedGlyph {
-        let text: String
-        let angleDeg: Double
-        let isSecondary: Bool
-    }
-
-    private struct ArcLayout {
-        let startAngle: Double
-        let endAngle: Double
-        let iconAngleDeg: Double
-        let glyphs: [CurvedGlyph]
-    }
-
     let center: CGPoint
     let innerRadius: CGFloat
     let outerRadius: CGFloat
     let item: RadialMenuViewModel.HubFileItem
+    let precomputedLayout: RadialMenuViewModel.SingleFileArcLayout?
     let colorScheme: ColorScheme
 
     private var midRadius: CGFloat { (innerRadius + outerRadius) * 0.5 }
 
     var body: some View {
-        let layout = Self.computeLayout(name: item.name, sizeText: item.sizeText, midRadius: midRadius)
+        let layout = precomputedLayout ?? Self.computeLayout(name: item.name, sizeText: item.sizeText, midRadius: midRadius)
         let shape = RoundedSectorShape(
             innerRadius: innerRadius,
             outerRadius: outerRadius,
@@ -905,34 +918,16 @@ private struct SingleFileInfoArcView: View {
         )
 
         ZStack {
-            VisualEffectView(
-                material: colorScheme == .dark ? .hudWindow : .popover,
-                blendingMode: .behindWindow,
-                state: .active
-            )
-            .overlay(colorScheme == .dark ? Color.black.opacity(0.32) : Color.white.opacity(0.46))
-            .overlay(
-                LinearGradient(
-                    gradient: Gradient(colors: [
-                        Color.white.opacity(colorScheme == .dark ? 0.10 : 0.30),
-                        Color.clear
-                    ]),
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
-            .clipShape(shape)
-            .overlay(
-                shape.stroke(
-                    colorScheme == .dark ? Color.white.opacity(0.24) : Color.black.opacity(0.13),
-                    lineWidth: 0.85
-                )
-            )
-            .shadow(
-                color: Color.black.opacity(colorScheme == .dark ? 0.40 : 0.16),
-                radius: 10,
-                x: 0,
-                y: 4
+            GlassSurface(
+                shape: shape,
+                colorScheme: colorScheme,
+                tint: colorScheme == .dark ? Color.black.opacity(0.32) : Color.white.opacity(0.46),
+                specularOpacity: colorScheme == .dark ? 0.10 : 0.30,
+                strokeColor: colorScheme == .dark ? Color.white.opacity(0.24) : Color.black.opacity(0.13),
+                strokeWidth: 0.85,
+                shadowOpacity: colorScheme == .dark ? 0.40 : 0.16,
+                shadowRadius: 10,
+                shadowY: 4
             )
 
             // 起始文件图标/微缩图（随起点弧度微倾）
@@ -965,7 +960,11 @@ private struct SingleFileInfoArcView: View {
         }
     }
 
-    private static func computeLayout(name: String, sizeText: String, midRadius: CGFloat) -> ArcLayout {
+    static func computeLayout(
+        name: String,
+        sizeText: String,
+        midRadius: CGFloat
+    ) -> RadialMenuViewModel.SingleFileArcLayout {
         let nameFont = NSFont.systemFont(ofSize: 11.0, weight: .medium)
         let sizeFont = NSFont.monospacedDigitSystemFont(ofSize: 9.8, weight: .regular)
         let tracking: CGFloat = 0.45
@@ -988,33 +987,33 @@ private struct SingleFileInfoArcView: View {
         let maxContentArcPx = midRadius * CGFloat(144.0 * .pi / 180.0)
         let maxNameArcPx = max(48.0, maxContentArcPx - iconWidth - iconGap - suffixWidth)
 
-        var fittedName = name
-        var nameEntries = measureChars(fittedName, font: nameFont)
-        var nameWidth = nameEntries.reduce(CGFloat(0)) { $0 + $1.1 }
+        // O(N) 一次测量全部字符宽度，超长时直接复用单字符宽度做线性裁剪（无二次重复测量）
+        let rawNameEntries = measureChars(name, font: nameFont)
+        var nameEntries = rawNameEntries
+        var nameWidth = rawNameEntries.reduce(CGFloat(0)) { $0 + $1.1 }
 
-        if nameWidth > maxNameArcPx {
-            let chars = Array(name)
-            // 优先保留文件后缀与尾部标识，中间省略
+        if nameWidth > maxNameArcPx, rawNameEntries.count > 4 {
             let extPartLen: Int = {
-                if let dotIdx = chars.lastIndex(of: "."), chars.count - dotIdx <= 8 {
-                    return min(chars.count - 2, (chars.count - dotIdx) + 3)
+                if let dotIdx = rawNameEntries.lastIndex(where: { $0.0 == "." }),
+                   rawNameEntries.count - dotIdx <= 8 {
+                    return min(rawNameEntries.count - 2, (rawNameEntries.count - dotIdx) + 3)
                 }
-                return min(6, max(2, chars.count / 3))
+                return min(6, max(2, rawNameEntries.count / 3))
             }()
-            var headLen = max(2, chars.count - extPartLen - 1)
-            let tailLen = min(extPartLen, max(2, chars.count - 3))
-            while headLen > 1 {
-                let candidate = String(chars.prefix(headLen)) + "…" + String(chars.suffix(tailLen))
-                let entries = measureChars(candidate, font: nameFont)
-                let w = entries.reduce(CGFloat(0)) { $0 + $1.1 }
-                if w <= maxNameArcPx || headLen <= 2 {
-                    fittedName = candidate
-                    nameEntries = entries
-                    nameWidth = w
-                    break
-                }
+            let tailLen = min(extPartLen, max(2, rawNameEntries.count - 3))
+            let ellipsisEntry = measureChars("…", font: nameFont)
+            let ellipsisWidth = ellipsisEntry.reduce(CGFloat(0)) { $0 + $1.1 }
+            let tailEntries = Array(rawNameEntries.suffix(tailLen))
+            let tailWidth = tailEntries.reduce(CGFloat(0)) { $0 + $1.1 }
+
+            var headLen = max(2, rawNameEntries.count - tailLen - 1)
+            var headWidth = rawNameEntries.prefix(headLen).reduce(CGFloat(0)) { $0 + $1.1 }
+            while headLen > 2 && (headWidth + ellipsisWidth + tailWidth) > maxNameArcPx {
                 headLen -= 1
+                headWidth -= rawNameEntries[headLen].1
             }
+            nameEntries = Array(rawNameEntries.prefix(headLen)) + ellipsisEntry + tailEntries
+            nameWidth = headWidth + ellipsisWidth + tailWidth
         }
 
         let totalContentPx = iconWidth + iconGap + nameWidth + suffixWidth
@@ -1028,21 +1027,21 @@ private struct SingleFileInfoArcView: View {
         let iconAngleDeg = startContentDeg + pxToDeg(iconWidth * 0.5)
 
         var cursorPx = iconWidth + iconGap
-        var glyphs: [CurvedGlyph] = []
+        var glyphs: [RadialMenuViewModel.CurvedGlyph] = []
         glyphs.reserveCapacity(nameEntries.count + suffixEntries.count)
 
         for (ch, adv) in nameEntries {
             let midPx = cursorPx + adv * 0.5
-            glyphs.append(CurvedGlyph(text: ch, angleDeg: startContentDeg + pxToDeg(midPx), isSecondary: false))
+            glyphs.append(RadialMenuViewModel.CurvedGlyph(text: ch, angleDeg: startContentDeg + pxToDeg(midPx), isSecondary: false))
             cursorPx += adv
         }
         for (ch, adv) in suffixEntries {
             let midPx = cursorPx + adv * 0.5
-            glyphs.append(CurvedGlyph(text: ch, angleDeg: startContentDeg + pxToDeg(midPx), isSecondary: true))
+            glyphs.append(RadialMenuViewModel.CurvedGlyph(text: ch, angleDeg: startContentDeg + pxToDeg(midPx), isSecondary: true))
             cursorPx += adv
         }
 
-        return ArcLayout(
+        return RadialMenuViewModel.SingleFileArcLayout(
             startAngle: -ribbonSpanDeg * 0.5,
             endAngle: ribbonSpanDeg * 0.5,
             iconAngleDeg: iconAngleDeg,
@@ -1105,34 +1104,16 @@ private struct MultiFileInfoHaloView: View {
                 )
 
                 ZStack {
-                    VisualEffectView(
-                        material: colorScheme == .dark ? .hudWindow : .popover,
-                        blendingMode: .behindWindow,
-                        state: .active
-                    )
-                    .overlay(colorScheme == .dark ? Color.black.opacity(0.32) : Color.white.opacity(0.46))
-                    .overlay(
-                        LinearGradient(
-                            gradient: Gradient(colors: [
-                                Color.white.opacity(colorScheme == .dark ? 0.10 : 0.30),
-                                Color.clear
-                            ]),
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .clipShape(shape)
-                    .overlay(
-                        shape.stroke(
-                            colorScheme == .dark ? Color.white.opacity(0.24) : Color.black.opacity(0.13),
-                            lineWidth: 0.85
-                        )
-                    )
-                    .shadow(
-                        color: Color.black.opacity(colorScheme == .dark ? 0.38 : 0.15),
-                        radius: 8,
-                        x: 0,
-                        y: 3
+                    GlassSurface(
+                        shape: shape,
+                        colorScheme: colorScheme,
+                        tint: colorScheme == .dark ? Color.black.opacity(0.32) : Color.white.opacity(0.46),
+                        specularOpacity: colorScheme == .dark ? 0.10 : 0.30,
+                        strokeColor: colorScheme == .dark ? Color.white.opacity(0.24) : Color.black.opacity(0.13),
+                        strokeWidth: 0.85,
+                        shadowOpacity: colorScheme == .dark ? 0.38 : 0.15,
+                        shadowRadius: 8,
+                        shadowY: 3
                     )
 
                     petalLabel(entry)

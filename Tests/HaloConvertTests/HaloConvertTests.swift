@@ -542,4 +542,368 @@ final class HaloConvertTests: XCTestCase {
         let loaded = try ImagePipeline.loadCGImage(from: imgs[0])
         XCTAssertEqual(loaded.colorSpace?.model, .rgb)
     }
+
+    func testMustFixWatermarkNestedQAndHUDStateMachine() throws {
+        // 1. 外层 q...Q 包裹前置内联 /GS0 水印 + 正文，绝不能把正文一起清空
+        let stream = "q q /GS0 gs BT /F1 18 Tf 50 150 Td (SECRET_WM) Tj ET Q BT /F1 12 Tf 50 220 Td (KEEP_BODY_TEXT) Tj ET Q"
+        let obj1 = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+        let obj2 = "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+        let obj3 = "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 4 0 R >> /ExtGState << /GS0 << /Type /ExtGState /ca 0.2 >> >> >> /Contents 5 0 R >>\nendobj\n"
+        let obj4 = "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n"
+        let obj5 = "5 0 obj\n<< /Length \(stream.utf8.count) >>\nstream\n\(stream)\nendstream\nendobj\n"
+        var raw = "%PDF-1.4\n"
+        var offsets: [Int] = []
+        for o in [obj1, obj2, obj3, obj4, obj5] { offsets.append(raw.utf8.count); raw += o }
+        let xrefPos = raw.utf8.count
+        raw += "xref\n0 6\n0000000000 65535 f \n"
+        for off in offsets { raw += String(format: "%010d 00000 n \n", off) }
+        raw += "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n\(xrefPos)\n%%EOF\n"
+
+        let (cleanedBytes, removedBlocks, _) = PDFWatermarkCleaner.stripStreamAndImageWatermarks(
+            from: Data(raw.utf8),
+            enableRasterImageCleaning: false,
+            cancellationToken: nil
+        )
+        let nestedOut = tempDir.appendingPathComponent("nested_q_out.pdf")
+        try cleanedBytes.write(to: nestedOut)
+        let txt = PDFDocument(url: nestedOut)?.page(at: 0)?.string ?? ""
+        XCTAssertEqual(removedBlocks, 1)
+        XCTAssertFalse(txt.contains("SECRET_WM"))
+        XCTAssertTrue(txt.contains("KEEP_BODY_TEXT"))
+
+        // 2. ProgressHUD 状态机：防幽灵复活 + 并发任务不得冲掉失败横幅
+        let hud = ProgressHUDController()
+        let a = UUID(), b = UUID()
+        hud.beginTask(taskID: a, title: "TaskA", queuedCount: 1)
+        hud.showCancelled(taskID: a, title: "TaskA")
+        hud.updateProgress(taskID: a, title: "TaskA", detail: "late", progress: 0.5, queuedCount: 1)
+        XCTAssertEqual(hud.trackedRunningTaskCount, 0)
+        if case .cancelled = hud.currentState {} else { XCTFail("Late progress resurrected cancelled task") }
+
+        hud.beginTask(taskID: a, title: "TaskA", queuedCount: 2)
+        hud.beginTask(taskID: b, title: "TaskB", queuedCount: 2)
+        hud.showFailure(taskID: a, title: "TaskA Failed", reason: "boom")
+        hud.updateProgress(taskID: b, title: "TaskB", detail: "50%", progress: 0.5, queuedCount: 1)
+        if case .failure(let title, _) = hud.currentState {
+            XCTAssertEqual(title, "TaskA Failed")
+        } else {
+            XCTFail("Concurrent task progress overwrote failure banner")
+        }
+        hud.dismiss()
+    }
+
+    // MARK: - 阶段 2 CI 关键路径补测（Zip Bomb / JPEG DCT / 并发取消 / 路径安全 / 自启隔离 / 进程取消）
+
+    func testDocxZipBombRejection() throws {
+        let fm = FileManager.default
+        let bombDir = tempDir.appendingPathComponent("ci_zipbomb_src", isDirectory: true)
+        let bombWordDir = bombDir.appendingPathComponent("word", isDirectory: true)
+        try fm.createDirectory(at: bombWordDir, withIntermediateDirectories: true)
+        try Data(repeating: 0x20, count: 52 * 1024 * 1024).write(to: bombWordDir.appendingPathComponent("document.xml"))
+
+        let bombDocx = tempDir.appendingPathComponent("ci_bomb.docx")
+        let zipRes = try SafeProcessRunner.run(
+            executablePath: "/usr/bin/zip",
+            arguments: ["-q", "-r", bombDocx.path, "word"],
+            currentDirectoryURL: bombDir,
+            timeoutSeconds: 20
+        )
+        XCTAssertEqual(zipRes.exitCode, 0)
+
+        XCTAssertThrowsError(try DocxNativeEngine.parseDocx(url: bombDocx)) { error in
+            guard case ConversionError.invalidInput = error else {
+                XCTFail("Expected ConversionError.invalidInput for >50MB zip bomb, got \(error)")
+                return
+            }
+        }
+    }
+
+    func testPDFWatermarkCleanerDCTImage() throws {
+        let jw = 240, jh = 180
+        guard let jCtx = CGContext(
+            data: nil,
+            width: jw,
+            height: jh,
+            bitsPerComponent: 8,
+            bytesPerRow: jw * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else {
+            XCTFail("Unable to create JPEG test context")
+            return
+        }
+        jCtx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        jCtx.fill(CGRect(x: 0, y: 0, width: jw, height: jh))
+        jCtx.setFillColor(CGColor(red: 0.15, green: 0.15, blue: 0.15, alpha: 1))
+        jCtx.fill(CGRect(x: 30, y: 80, width: 20, height: 18))
+        jCtx.setFillColor(CGColor(red: 0.93, green: 0.93, blue: 0.93, alpha: 1))
+        for (ox, oy) in [(25, 15), (145, 15), (25, 130), (145, 130)] {
+            jCtx.fill(CGRect(x: ox, y: oy, width: 22, height: 6))
+        }
+        let jpegData = NSMutableData()
+        guard let cgImg = jCtx.makeImage(),
+              let jDest = CGImageDestinationCreateWithData(jpegData, "public.jpeg" as CFString, 1, nil) else {
+            XCTFail("Unable to encode test JPEG")
+            return
+        }
+        CGImageDestinationAddImage(jDest, cgImg, [kCGImageDestinationLossyCompressionQuality: 0.95] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(jDest))
+
+        guard let provider = CGDataProvider(data: jpegData as CFData),
+              let jpegStreamCG = CGImage(jpegDataProviderSource: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) else {
+            XCTFail("Unable to build JPEG stream image")
+            return
+        }
+        let dctPDF = tempDir.appendingPathComponent("ci_dct_wm.pdf")
+        var dctBox = CGRect(x: 0, y: 0, width: jw, height: jh)
+        guard let dctCtx = CGContext(dctPDF as CFURL, mediaBox: &dctBox, nil) else {
+            XCTFail("Unable to create DCT test PDF")
+            return
+        }
+        dctCtx.beginPDFPage(nil)
+        dctCtx.draw(jpegStreamCG, in: dctBox)
+        dctCtx.endPDFPage()
+        dctCtx.closePDF()
+
+        let dctOut = tempDir.appendingPathComponent("ci_dct_wm_out.pdf")
+        let res = PDFWatermarkCleaner.prepareCleanPDF(sourceURL: dctPDF, destinationURL: dctOut)
+        XCTAssertTrue(res.didClean)
+        XCTAssertEqual(res.removedRasterImages, 1)
+        XCTAssertEqual(PDFDocument(url: dctOut)?.pageCount, 1)
+    }
+
+    func testConverterRegistryConcurrencyAndCancellation() throws {
+        final class SlowMockConverter: FileConverter {
+            let converterID = "ciSlowMock"
+            let lock = NSLock()
+            var currentActive = 0
+            var maxObservedConcurrent = 0
+
+            func menuNodes(for urls: [URL], kind: InputSelectionKind) -> [ConversionNode] { [] }
+            func convert(request: ConversionRequest, progress: @escaping ProgressHandler) throws -> ConversionResult {
+                lock.lock()
+                currentActive += 1
+                if currentActive > maxObservedConcurrent { maxObservedConcurrent = currentActive }
+                lock.unlock()
+                defer {
+                    lock.lock()
+                    currentActive -= 1
+                    lock.unlock()
+                }
+                for _ in 0..<15 {
+                    try request.cancellationToken.throwIfCancelled()
+                    usleep(20_000)
+                }
+                return ConversionResult(outputURLs: [], primaryRevealURL: request.inputURLs[0], engineUsed: "mock", summary: "ok")
+            }
+        }
+
+        let mock = SlowMockConverter()
+        let bounded = ConverterRegistry(converters: [mock], maxConcurrentTasks: 2)
+        let dummy = try makeTestPNG(name: "ci_conc.png", width: 20, height: 20)
+        let action = ConversionAction(converterID: "ciSlowMock", operationID: "op", targetFormat: "png", displayTitle: "mock")
+        let settings = AppSettingsSnapshot()
+
+        let group = DispatchGroup()
+        for _ in 0..<5 {
+            group.enter()
+            let req = ConversionRequest(inputURLs: [dummy], action: action, settings: settings)
+            bounded.execute(request: req, progress: { _, _ in }) { _ in
+                group.leave()
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 8.0), .success)
+        XCTAssertLessThanOrEqual(mock.maxObservedConcurrent, 2)
+
+        // 单任务取消（包含排队中与运行中）+ cancelAll 全量结算
+        let allGroup = DispatchGroup()
+        let countLock = NSLock()
+        var cancelledCount = 0
+        var taskIDs: [UUID] = []
+        for _ in 0..<4 {
+            allGroup.enter()
+            let req = ConversionRequest(inputURLs: [dummy], action: action, settings: settings, cancellationToken: CancellationToken())
+            let tid = bounded.execute(request: req, progress: { _, _ in }) { result in
+                if case .failure(let err) = result, (err as? ConversionError) == .cancelled {
+                    countLock.lock()
+                    cancelledCount += 1
+                    countLock.unlock()
+                }
+                allGroup.leave()
+            }
+            taskIDs.append(tid)
+        }
+        usleep(30_000)
+        if let lastID = taskIDs.last {
+            bounded.cancel(taskID: lastID)
+        }
+        bounded.cancelAll(waitTimeout: 2.0)
+        XCTAssertEqual(allGroup.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(cancelledCount, 4)
+        XCTAssertEqual(bounded.pendingOrRunningCount, 0)
+    }
+
+    func testLaunchAtLoginTranslocationAndIdempotentSync() throws {
+        let fm = FileManager.default
+        let loginDir = tempDir.appendingPathComponent("ci_login", isDirectory: true)
+        XCTAssertThrowsError(
+            try LaunchAtLoginManager.setEnabled(
+                true,
+                executablePath: "/private/var/folders/xx/AppTranslocation/ABC/d/HaloConvert.app/Contents/MacOS/HaloConvert",
+                in: loginDir
+            )
+        )
+
+        try LaunchAtLoginManager.setEnabled(
+            true,
+            executablePath: "/Applications/HaloConvert.app/Contents/MacOS/HaloConvert",
+            in: loginDir
+        )
+        let plistFile = LaunchAtLoginManager.plistURL(in: loginDir)
+        let pastDate = Date(timeIntervalSinceNow: -3600)
+        try fm.setAttributes([.modificationDate: pastDate], ofItemAtPath: plistFile.path)
+        LaunchAtLoginManager.syncPathIfEnabled(
+            executablePath: "/Applications/HaloConvert.app/Contents/MacOS/HaloConvert",
+            in: loginDir
+        )
+        let mtimeAfter = (try fm.attributesOfItem(atPath: plistFile.path)[.modificationDate] as? Date) ?? Date()
+        XCTAssertLessThan(abs(mtimeAfter.timeIntervalSince(pastDate)), 2.0)
+        try LaunchAtLoginManager.setEnabled(false, in: loginDir)
+        XCTAssertFalse(LaunchAtLoginManager.isEnabled(in: loginDir))
+    }
+
+    func testPathSanitizationRollbackGuardAndValidRegularFiles() throws {
+        let fm = FileManager.default
+        let regularSrc = tempDir.appendingPathComponent("ci_regular.txt")
+        try Data("hello".utf8).write(to: regularSrc)
+        let goodLink = tempDir.appendingPathComponent("ci_good_link.txt")
+        try fm.createSymbolicLink(at: goodLink, withDestinationURL: regularSrc)
+        let brokenLink = tempDir.appendingPathComponent("ci_broken_link.txt")
+        try fm.createSymbolicLink(at: brokenLink, withDestinationURL: tempDir.appendingPathComponent("missing.txt"))
+
+        let filtered = FileClassifier.validRegularFiles(from: [
+            URL(string: "https://example.com/a.png")!,
+            URL(fileURLWithPath: "/dev/null"),
+            tempDir,
+            brokenLink,
+            goodLink
+        ])
+        XCTAssertEqual(filtered.count, 1)
+        XCTAssertEqual(filtered[0].lastPathComponent, "ci_good_link.txt")
+
+        let pathDir = tempDir.appendingPathComponent("ci_paths", isDirectory: true)
+        try fm.createDirectory(at: pathDir, withIntermediateDirectories: true)
+        let safeDotDot = OutputPathResolver.uniqueFileURL(in: pathDir, baseName: "..", suffix: "../bad", extension: ".pdf/")
+        XCTAssertEqual(safeDotDot.deletingLastPathComponent().standardizedFileURL, pathDir.standardizedFileURL)
+        XCTAssertTrue(safeDotDot.lastPathComponent.hasPrefix("output_"))
+        XCTAssertEqual(safeDotDot.pathExtension, "pdf")
+        OutputPathResolver.releaseReservation(for: safeDotDot)
+
+        let userDir = tempDir.appendingPathComponent("ci_user_dir", isDirectory: true)
+        try fm.createDirectory(at: userDir, withIntermediateDirectories: true)
+        OutputPathResolver.rollbackFailedOutput(createdDirectory: userDir)
+        XCTAssertTrue(fm.fileExists(atPath: userDir.path))
+
+        let regDir = try OutputPathResolver.uniqueOutputFolder(near: regularSrc, folderName: "ci_reg_dir")
+        XCTAssertTrue(fm.fileExists(atPath: regDir.path))
+        OutputPathResolver.confirmOutputDirectory(regDir)
+        OutputPathResolver.rollbackFailedOutput(createdDirectory: regDir)
+        XCTAssertTrue(fm.fileExists(atPath: regDir.path))
+
+        let regDir2 = try OutputPathResolver.uniqueOutputFolder(near: regularSrc, folderName: "ci_reg_dir_fail")
+        OutputPathResolver.rollbackFailedOutput(createdDirectory: regDir2)
+        XCTAssertFalse(fm.fileExists(atPath: regDir2.path))
+    }
+
+    func testSafeProcessRunnerCancelAndTempCleanup() throws {
+        let fm = FileManager.default
+        let tok = CancellationToken()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.15) {
+            tok.cancel()
+        }
+        let start = Date()
+        XCTAssertThrowsError(
+            try SafeProcessRunner.run(
+                executablePath: "/bin/sh",
+                arguments: ["-c", "sleep 30"],
+                timeoutSeconds: 15.0,
+                cancellationToken: tok
+            )
+        ) { err in
+            XCTAssertEqual(err as? ConversionError, .cancelled)
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2.5)
+
+        let staleWord = fm.temporaryDirectory.appendingPathComponent("HaloWordTemp_ci_\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: staleWord, withIntermediateDirectories: true)
+        TempWorkspaceCleaner.cleanupStaleTempItems()
+        XCTAssertFalse(fm.fileExists(atPath: staleWord.path))
+    }
+
+    func testPDFWatermarkCleanerInlineCAOrderAndCRLFImageDict() throws {
+        // 1. /CA 1 在前、/ca 0.2 在后的内联 ExtGState 必须准确命中低透明度水印且保留正文
+        let stream = "q /GS0 gs BT /F1 18 Tf 50 150 Td (INLINE_CA_ORDER_WM) Tj ET Q BT /F1 12 Tf 50 220 Td (KEEP_BODY) Tj ET"
+        let obj1 = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+        let obj2 = "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+        let obj3 = "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 4 0 R >> /ExtGState << /GS0 << /Type /ExtGState /CA 1 /ca 0.2 >> >> >> /Contents 5 0 R >>\nendobj\n"
+        let obj4 = "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n"
+        let obj5 = "5 0 obj\n<< /Length \(stream.utf8.count) >>\nstream\n\(stream)\nendstream\nendobj\n"
+        var raw = "%PDF-1.4\n"
+        var offs: [Int] = []
+        for o in [obj1, obj2, obj3, obj4, obj5] { offs.append(raw.utf8.count); raw += o }
+        let xrefPos = raw.utf8.count
+        raw += "xref\n0 6\n0000000000 65535 f \n"
+        for off in offs { raw += String(format: "%010d 00000 n \n", off) }
+        raw += "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n\(xrefPos)\n%%EOF\n"
+        let (cleanedData, removedBlocks, _) = PDFWatermarkCleaner.stripStreamAndImageWatermarks(
+            from: Data(raw.utf8),
+            enableRasterImageCleaning: false,
+            cancellationToken: nil
+        )
+        XCTAssertGreaterThan(removedBlocks, 0)
+        let cleanedStr = String(data: cleanedData, encoding: .isoLatin1) ?? ""
+        XCTAssertFalse(cleanedStr.contains("INLINE_CA_ORDER_WM"))
+        XCTAssertTrue(cleanedStr.contains("KEEP_BODY"))
+
+        // 2. Windows PDF CRLF (\r\n) 分隔的 /Width\r\n /Height\r\n 图像字典必须正常解析并清洗水印
+        let w = 200, h = 140
+        var rgb = [UInt8](repeating: 255, count: w * h * 3)
+        for y in 60..<76 {
+            for x in 20..<40 {
+                let p = (y * w + x) * 3
+                rgb[p] = 25; rgb[p + 1] = 25; rgb[p + 2] = 25
+            }
+        }
+        for (ox, oy) in [(20, 15), (120, 15), (20, 100), (120, 100)] {
+            for y in oy..<(oy + 8) {
+                for x in ox..<(ox + 26) {
+                    let p = (y * w + x) * 3
+                    rgb[p] = 236; rgb[p + 1] = 236; rgb[p + 2] = 236
+                }
+            }
+        }
+        var pdfBytes = Data("%PDF-1.4\r\n".utf8)
+        var imgOffsets: [Int] = []
+        let iObj1 = "1 0 obj\r\n<< /Type /Catalog /Pages 2 0 R >>\r\nendobj\r\n"
+        let iObj2 = "2 0 obj\r\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\r\nendobj\r\n"
+        let iObj3 = "3 0 obj\r\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 140] /Resources << /XObject << /Im0 4 0 R >> >> >>\r\nendobj\r\n"
+        for o in [iObj1, iObj2, iObj3] { imgOffsets.append(pdfBytes.count); pdfBytes.append(Data(o.utf8)) }
+        imgOffsets.append(pdfBytes.count)
+        let imgHead = "4 0 obj\r\n<< /Type /XObject /Subtype /Image /Width\r\n\(w) /Height\r\n\(h) /ColorSpace /DeviceRGB /BitsPerComponent\r\n8 /Length \(rgb.count) >>\r\nstream\r\n"
+        pdfBytes.append(Data(imgHead.utf8))
+        pdfBytes.append(contentsOf: rgb)
+        pdfBytes.append(Data("\r\nendstream\r\nendobj\r\n".utf8))
+        let imgXref = pdfBytes.count
+        var imgTail = "xref\r\n0 5\r\n0000000000 65535 f \r\n"
+        for off in imgOffsets { imgTail += String(format: "%010d 00000 n \r\n", off) }
+        imgTail += "trailer\r\n<< /Size 5 /Root 1 0 R >>\r\nstartxref\r\n\(imgXref)\r\n%%EOF\r\n"
+        pdfBytes.append(Data(imgTail.utf8))
+
+        let (_, _, removedImgs) = PDFWatermarkCleaner.stripStreamAndImageWatermarks(
+            from: pdfBytes,
+            enableRasterImageCleaning: true,
+            cancellationToken: nil
+        )
+        XCTAssertEqual(removedImgs, 1)
+    }
 }

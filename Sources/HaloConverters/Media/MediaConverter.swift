@@ -10,7 +10,6 @@ import HaloCore
 ///   支持原画无损秒转封装（-c copy）、高质量调色板 GIF、双信号 Stall Watchdog 活跃续期与毫秒级进程组取消
 public final class MediaConverter: FileConverter {
     public let converterID = "media"
-    public let displayName = "视频与音频转换模块"
 
     public init() {}
 
@@ -31,6 +30,8 @@ public final class MediaConverter: FileConverter {
     public func menuNodes(for urls: [URL], kind: InputSelectionKind) -> [ConversionNode] {
         guard kind == .videoMedia else { return [] }
         let hasFFmpeg = MediaConverter.ffmpegExecutablePath != nil
+        let isExtended = urls.first.map { !FileClassifier.nativeVideoExtensions.contains($0.pathExtension.lowercased()) } ?? false
+        let usesFFmpegPath = hasFFmpeg && isExtended
         var audioChildren: [ConversionNode] = [
             ConversionNode(
                 id: "media.audio.m4a",
@@ -69,13 +70,15 @@ public final class MediaConverter: FileConverter {
                     ConversionNode(
                         id: "media.toMP4.original",
                         title: L10n.t("原图", "Original"),
-                        subtitle: hasFFmpeg ? L10n.t("无损秒转", "Fast Remux") : L10n.t("原画质量", "Best Quality"),
+                        subtitle: usesFFmpegPath ? L10n.t("无损秒转", "Fast Remux") : L10n.t("原画质量", "Best Quality"),
                         action: ConversionAction(
                             converterID: converterID,
                             operationID: "toMP4",
                             targetFormat: "mp4",
                             quality: .original,
-                            displayTitle: L10n.t("转为 MP4 · 原画无损", "Convert to MP4 · Original")
+                            displayTitle: usesFFmpegPath
+                                ? L10n.t("转为 MP4 · 原画无损", "Convert to MP4 · Fast Remux")
+                                : L10n.t("转为 MP4 · 原画", "Convert to MP4 · Original")
                         )
                     ),
                     ConversionNode(
@@ -93,7 +96,7 @@ public final class MediaConverter: FileConverter {
                     ConversionNode(
                         id: "media.toMP4.compact",
                         title: L10n.t("轻巧", "Compact"),
-                        subtitle: hasFFmpeg ? L10n.t("HEVC 小体积", "720p HEVC") : L10n.t("最小体积", "Smallest"),
+                        subtitle: usesFFmpegPath ? L10n.t("HEVC 小体积", "720p HEVC") : L10n.t("720p 轻巧", "720p Compact"),
                         action: ConversionAction(
                             converterID: converterID,
                             operationID: "toMP4",
@@ -334,30 +337,11 @@ public final class MediaConverter: FileConverter {
             } catch ConversionError.cancelled {
                 OutputPathResolver.rollbackFailedOutput(stagedURL: stagedURL, finalURL: outURL)
                 throw ConversionError.cancelled
-            } catch let err as ConversionError {
-                OutputPathResolver.rollbackFailedOutput(stagedURL: stagedURL, finalURL: nil)
-                if case .invalidInput = err {
-                    throw err
-                }
-                if let ffmpeg = MediaConverter.ffmpegExecutablePath {
-                    try runFFmpegExtractAudio(
-                        ffmpegPath: ffmpeg,
-                        sourceURL: src,
-                        destinationURL: outURL,
-                        format: outExt,
-                        cancellationToken: request.cancellationToken,
-                        progress: progress
-                    )
-                    return ConversionResult(
-                        outputURLs: [outURL],
-                        primaryRevealURL: outURL,
-                        engineUsed: "FFmpeg (音频提取)",
-                        summary: "已提取音频 \(outURL.lastPathComponent)"
-                    )
-                }
-                throw err
             } catch {
                 OutputPathResolver.rollbackFailedOutput(stagedURL: stagedURL, finalURL: nil)
+                if case ConversionError.invalidInput = error {
+                    throw error
+                }
                 if let ffmpeg = MediaConverter.ffmpegExecutablePath {
                     try runFFmpegExtractAudio(
                         ffmpegPath: ffmpeg,
@@ -538,8 +522,12 @@ public final class MediaConverter: FileConverter {
                 if let total = totalDuration, total > 0, let cur = fp.seconds {
                     let ratio = min(0.95, max(0.05, cur / total))
                     let pct = Int((ratio * 100.0).rounded())
-                    let speedNote = fp.speed.map { " · \($0)" } ?? ""
-                    progress(ratio, "\(label) · \(pct)%（\(self.formatHMS(cur))/\(self.formatHMS(total))\(speedNote)）")
+                    if !isActive && idleSec >= 4 {
+                        progress(ratio, "\(label) · \(pct)%（等待响应 · \(idleSec)s / 45s）")
+                    } else {
+                        let speedNote = fp.speed.map { " · \($0)" } ?? ""
+                        progress(ratio, "\(label) · \(pct)%（\(self.formatHMS(cur))/\(self.formatHMS(total))\(speedNote)）")
+                    }
                 } else if isActive {
                     let p = min(0.88, 0.20 + Double(elapsed) / (Double(elapsed) + 35.0) * 0.68)
                     progress(p, "\(label) · 已耗时 \(elapsed)s（引擎活跃）")
@@ -551,31 +539,33 @@ public final class MediaConverter: FileConverter {
         }
 
         let safeInput = try safeLocalFFmpegInput(sourceURL)
+        func makeMP4Args(_ middleArgs: [String]) -> [String] {
+            var args = [
+                "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                "-protocol_whitelist", "file",
+                "-fflags", "+genpts", "-i", safeInput,
+                "-map", "0:v:0", "-map", "0:a:0?"
+            ]
+            args.append(contentsOf: middleArgs)
+            args.append(contentsOf: [
+                "-avoid_negative_ts", "make_zero",
+                "-movflags", "+faststart",
+                "-progress", progressFile.path,
+                stagedOutput.path
+            ])
+            return args
+        }
+
         // 1. 原画档优先尝试极速无损重封装（-c copy + TS 时间戳修复，几 GB 的 MKV/TS 几秒完成且零画质损失）
         if quality == .original {
             progress(0.10, "尝试无损秒转封装 MP4...")
             let remuxAttempts: [[String]] = [
                 // 兼容 TS/M2TS 录屏常见的 DTS 跳变与 AAC ADTS 音频头
-                ["-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                 "-protocol_whitelist", "file",
-                 "-fflags", "+genpts", "-i", safeInput,
-                 "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-bsf:a", "aac_adtstoasc",
-                 "-avoid_negative_ts", "make_zero", "-movflags", "+faststart",
-                 "-progress", progressFile.path, stagedOutput.path],
+                makeMP4Args(["-c", "copy", "-bsf:a", "aac_adtstoasc"]),
                 // 标准 MKV/MOV/FLV 流直接无损拷贝
-                ["-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                 "-protocol_whitelist", "file",
-                 "-fflags", "+genpts", "-i", safeInput,
-                 "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
-                 "-avoid_negative_ts", "make_zero", "-movflags", "+faststart",
-                 "-progress", progressFile.path, stagedOutput.path],
+                makeMP4Args(["-c", "copy"]),
                 // 视频无损拷贝 + 仅音频转 AAC（应对 MKV/TS 中常见 AC3/DTS/Opus/MP2 音轨）
-                ["-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                 "-protocol_whitelist", "file",
-                 "-fflags", "+genpts", "-i", safeInput,
-                 "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-                 "-avoid_negative_ts", "make_zero", "-movflags", "+faststart",
-                 "-progress", progressFile.path, stagedOutput.path]
+                makeMP4Args(["-c:v", "copy", "-c:a", "aac", "-b:a", "192k"])
             ]
 
             for (attemptIdx, args) in remuxAttempts.enumerated() {
@@ -649,36 +639,19 @@ public final class MediaConverter: FileConverter {
         if tryVideoToolbox {
             try? fm.removeItem(at: stagedOutput)
             try? fm.removeItem(at: progressFile)
-            var vtArgs = [
-                "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                "-protocol_whitelist", "file",
-                "-fflags", "+genpts", "-i", safeInput,
-                "-map", "0:v:0", "-map", "0:a:0?"
-            ]
+            var vtMiddle: [String] = []
             if let vf = scaleFilter {
-                vtArgs.append(contentsOf: ["-vf", vf])
+                vtMiddle.append(contentsOf: ["-vf", vf])
             }
-            if useHEVCForVT {
-                vtArgs.append(contentsOf: [
-                    "-c:v", "hevc_videotoolbox",
-                    "-tag:v", "hvc1"
-                ])
-            } else {
-                vtArgs.append(contentsOf: [
-                    "-c:v", "h264_videotoolbox"
-                ])
-            }
-            vtArgs.append(contentsOf: [
+            vtMiddle.append(contentsOf: useHEVCForVT ? ["-c:v", "hevc_videotoolbox", "-tag:v", "hvc1"] : ["-c:v", "h264_videotoolbox"])
+            vtMiddle.append(contentsOf: [
                 "-b:v", "\(vtTargetKbps)k",
                 "-maxrate", "\(Int(Double(vtTargetKbps) * 1.4))k",
                 "-bufsize", "\(vtTargetKbps * 2)k",
                 "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", audioBitrate,
-                "-avoid_negative_ts", "make_zero",
-                "-movflags", "+faststart",
-                "-progress", progressFile.path,
-                stagedOutput.path
+                "-c:a", "aac", "-b:a", audioBitrate
             ])
+            let vtArgs = makeMP4Args(vtMiddle)
 
             let vtLabel = useHEVCForVT ? "FFmpeg HEVC 硬件高压缩" : "FFmpeg H.264 硬件加速"
             progress(0.08, "启动 \(vtLabel)...")
@@ -714,23 +687,15 @@ public final class MediaConverter: FileConverter {
         try? fm.removeItem(at: stagedOutput)
         try? fm.removeItem(at: progressFile)
 
-        var x264Args = [
-            "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-            "-protocol_whitelist", "file",
-            "-fflags", "+genpts", "-i", safeInput,
-            "-map", "0:v:0", "-map", "0:a:0?"
-        ]
+        var x264Middle: [String] = []
         if let vf = scaleFilter {
-            x264Args.append(contentsOf: ["-vf", vf])
+            x264Middle.append(contentsOf: ["-vf", vf])
         }
-        x264Args.append(contentsOf: [
+        x264Middle.append(contentsOf: [
             "-c:v", "libx264", "-crf", crf, "-preset", x264Preset, "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", audioBitrate,
-            "-avoid_negative_ts", "make_zero",
-            "-movflags", "+faststart",
-            "-progress", progressFile.path,
-            stagedOutput.path
+            "-c:a", "aac", "-b:a", audioBitrate
         ])
+        let x264Args = makeMP4Args(x264Middle)
 
         progress(0.10, "FFmpeg H.264 快速转码中（活跃自动续期，可随时取消）...")
         let res = try SafeProcessRunner.runWithWatchdog(

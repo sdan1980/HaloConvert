@@ -171,6 +171,31 @@ public enum PDFWatermarkCleaner {
         return false
     }
 
+    // MARK: - 预编译正则缓存（避免在 PDF 逐对象/逐流循环中重复编译 NSRegularExpression）
+
+    private static let leadingIndirectRefRegex = try? NSRegularExpression(pattern: "^(\\d+)\\s+\\d+\\s+R\\b", options: [])
+    private static let indirectRefRegex = try? NSRegularExpression(pattern: "(\\d+)\\s+\\d+\\s+R\\b", options: [])
+    private static let directStreamLengthRegex = try? NSRegularExpression(pattern: "/Length\\s+(\\d+)(?!\\s+\\d+\\s+R)", options: [])
+    private static let indirectObjectHeaderRegex = try? NSRegularExpression(pattern: "(?m)^(\\d+)\\s+(\\d+)\\s+obj\\b", options: [])
+    private static let lowAlphaExtGStateRegex = try? NSRegularExpression(pattern: "(?:/ca|/CA)\\s+([0-9]*\\.?[0-9]+)", options: [])
+    private static let resourceRefRegex = try? NSRegularExpression(pattern: "(/[A-Za-z0-9_\\.\\-]+)\\s+(\\d+)\\s+0\\s+R", options: [])
+    private static let inlineLowAlphaGSRegex = try? NSRegularExpression(
+        pattern: "(/[A-Za-z0-9_\\.\\-]+)\\s*(<<[^<>]*>>)",
+        options: [.dotMatchesLineSeparators]
+    )
+    private static let dictMatrixRegex = try? NSRegularExpression(
+        pattern: "/Matrix\\s*\\[\\s*([-+]?[0-9]*\\.?[0-9]+)\\s+([-+]?[0-9]*\\.?[0-9]+)\\s+([-+]?[0-9]*\\.?[0-9]+)\\s+([-+]?[0-9]*\\.?[0-9]+)",
+        options: []
+    )
+    private static let trailerPrevRegex = try? NSRegularExpression(pattern: "/Prev\\s+\\d+", options: [])
+    private static let trailerSizeRegex = try? NSRegularExpression(pattern: "/Size\\s+\\d+", options: [])
+    private static let streamLengthReplaceRegex = try? NSRegularExpression(pattern: "/Length\\s+(?:\\d+\\s+\\d+\\s+R|\\d+)", options: [])
+    private static let emptyActualTextSpanRegex = try? NSRegularExpression(
+        pattern: "/Span\\s*<<[^>]*?/ActualText[^>]*?>>\\s*BDC\\s*EMC",
+        options: [.dotMatchesLineSeparators]
+    )
+    private static let inlineImageStartRegex = try? NSRegularExpression(pattern: "(?:^|[\\s\\]])BI[\\s/]", options: [])
+
     // MARK: - 标准 PDF 对象解析、矢量水印剥离与内嵌图像清洗（保留全部对象、重建精确 xref）
 
     private struct PDFIndirectObject {
@@ -179,7 +204,7 @@ public enum PDFWatermarkCleaner {
         var rawBody: Data
     }
 
-    private static func stripStreamAndImageWatermarks(
+    internal static func stripStreamAndImageWatermarks(
         from data: Data,
         enableRasterImageCleaning: Bool,
         cancellationToken: CancellationToken?
@@ -212,8 +237,7 @@ public enum PDFWatermarkCleaner {
         var pageDicts = [(dictStr: String, contentRefs: [Int])]()
 
         for obj in objects {
-            let hasStream = splitStreamObject(obj.rawBody) != nil
-            guard let dictStr = extractHeaderDictString(from: obj.rawBody) else { continue }
+            guard let (dictStr, hasStream) = inspectObjectHeader(obj.rawBody) else { continue }
             objectDictMap[obj.objNum] = dictStr
             if !hasStream {
                 let trimmed = dictStr.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -257,14 +281,12 @@ public enum PDFWatermarkCleaner {
 
         // 构建全局兜底集合，同时按 Page / Form / Pattern 对象隔离独立 /Resources 作用域，
         // 防止不同页面复用相同资源名（如 /GS0 在第 1 页为半透明、在第 2 页为不透明正文）导致误删
-        var globalLowAlphaGSNames = collectResourceNames(objects: objects, sectionKey: "/ExtGState", targetObjNums: lowAlphaObjNums)
-        let globalFormXObjNames = collectResourceNames(objects: objects, sectionKey: "/XObject", targetObjNums: formXObjNums)
-        let globalWatermarkOCGNames = collectResourceNames(objects: objects, sectionKey: "/Properties", targetObjNums: watermarkOCGObjNums)
-        for obj in objects {
-            if let s = objectDictMap[obj.objNum], s.contains("/ExtGState") {
-                for name in findInlineLowAlphaGSNames(in: s) {
-                    globalLowAlphaGSNames.insert(name)
-                }
+        var globalLowAlphaGSNames = collectGlobalResourceNames(objectDictMap: objectDictMap, sectionKey: "/ExtGState", targetObjNums: lowAlphaObjNums)
+        let globalFormXObjNames = collectGlobalResourceNames(objectDictMap: objectDictMap, sectionKey: "/XObject", targetObjNums: formXObjNums)
+        let globalWatermarkOCGNames = collectGlobalResourceNames(objectDictMap: objectDictMap, sectionKey: "/Properties", targetObjNums: watermarkOCGObjNums)
+        for s in objectDictMap.values where s.contains("/ExtGState") {
+            for name in findInlineLowAlphaGSNames(in: s) {
+                globalLowAlphaGSNames.insert(name)
             }
         }
         let globalScope = ScopedResources(
@@ -384,7 +406,7 @@ public enum PDFWatermarkCleaner {
 
         // 更新 trailer /Size（移除旧 /Prev 避免指向失效旧 xref）
         var cleanTrailer = trailerDict
-        if let prevRegex = try? NSRegularExpression(pattern: "/Prev\\s+\\d+", options: []) {
+        if let prevRegex = trailerPrevRegex {
             cleanTrailer = prevRegex.stringByReplacingMatches(
                 in: cleanTrailer,
                 options: [],
@@ -392,7 +414,7 @@ public enum PDFWatermarkCleaner {
                 withTemplate: ""
             )
         }
-        if let sizeRegex = try? NSRegularExpression(pattern: "/Size\\s+\\d+", options: []) {
+        if let sizeRegex = trailerSizeRegex {
             cleanTrailer = sizeRegex.stringByReplacingMatches(
                 in: cleanTrailer,
                 options: [],
@@ -416,7 +438,7 @@ public enum PDFWatermarkCleaner {
             return []
         }
         // 单一引用：/Contents 3 0 R
-        guard let regex = try? NSRegularExpression(pattern: "^(\\d+)\\s+\\d+\\s+R\\b", options: []) else {
+        guard let regex = leadingIndirectRefRegex else {
             return []
         }
         let ns = tail as NSString
@@ -428,7 +450,7 @@ public enum PDFWatermarkCleaner {
     }
 
     private static func extractIndirectObjRefs(from str: String) -> [Int] {
-        guard let regex = try? NSRegularExpression(pattern: "(\\d+)\\s+\\d+\\s+R\\b", options: []) else {
+        guard let regex = indirectRefRegex else {
             return []
         }
         let ns = str as NSString
@@ -437,16 +459,14 @@ public enum PDFWatermarkCleaner {
         }
     }
 
-    /// 精确切分 PDF 流对象：先配对跳过顶层字典 `<< ... >>`（忽略括号字符串内的 `"stream"` 字样），
-    /// 仅在 `>>` 之后紧邻空白处匹配 `stream`，并优先按直接整数 `/Length N` 切片避免误删末字节 `0x0D`
-    private static func splitStreamObject(_ rawBody: Data) -> (dictStr: String, streamBytes: Data)? {
-        let bytes = [UInt8](rawBody)
+    /// 定位对象体首部顶层字典 `<< ... >>` 的结束位置以及紧随其后的 `stream` 负载起点（零拷贝扫描，不复制流二进制数据）
+    private static func locateStreamHeader(in bytes: UnsafeBufferPointer<UInt8>) -> (dictEnd: Int, contentStart: Int?) {
         let n = bytes.count
         var i = 0
         while i < n && (bytes[i] == 0x20 || bytes[i] == 0x09 || bytes[i] == 0x0A || bytes[i] == 0x0D) {
             i += 1
         }
-        guard i + 1 < n, bytes[i] == 0x3C, bytes[i + 1] == 0x3C else { return nil }
+        guard i + 1 < n, bytes[i] == 0x3C, bytes[i + 1] == 0x3C else { return (-1, nil) }
 
         var depth = 0
         var dictEnd = -1
@@ -477,16 +497,17 @@ public enum PDFWatermarkCleaner {
             }
             i += 1
         }
-        guard dictEnd > 0 else { return nil }
+        guard dictEnd > 0 else { return (-1, nil) }
 
         var sPos = dictEnd
         while sPos < n && (bytes[sPos] == 0x20 || bytes[sPos] == 0x09 || bytes[sPos] == 0x0A || bytes[sPos] == 0x0D) {
             sPos += 1
         }
-        let marker: [UInt8] = [0x73, 0x74, 0x72, 0x65, 0x61, 0x6D] // "stream"
-        guard sPos + 6 < n else { return nil }
-        for k in 0..<6 {
-            if bytes[sPos + k] != marker[k] { return nil }
+        // 匹配 "stream" + EOL
+        guard sPos + 6 < n,
+              bytes[sPos] == 0x73, bytes[sPos + 1] == 0x74, bytes[sPos + 2] == 0x72,
+              bytes[sPos + 3] == 0x65, bytes[sPos + 4] == 0x61, bytes[sPos + 5] == 0x6D else {
+            return (dictEnd, nil)
         }
         var contentStart = sPos + 6
         if contentStart + 1 < n && bytes[contentStart] == 0x0D && bytes[contentStart + 1] == 0x0A {
@@ -494,35 +515,67 @@ public enum PDFWatermarkCleaner {
         } else if contentStart < n && (bytes[contentStart] == 0x0A || bytes[contentStart] == 0x0D) {
             contentStart += 1
         } else {
-            return nil
+            return (dictEnd, nil)
         }
+        return (dictEnd, contentStart)
+    }
 
-        let endStreamMarker = Data("endstream".utf8)
-        guard let eRange = rawBody.range(of: endStreamMarker, options: .backwards, in: contentStart..<n) else {
-            return nil
+    /// 轻量级首部检查：仅解码对象头部字典并判断是否为流对象，完全跳过大图像/字体二进制流字节拷贝
+    private static func inspectObjectHeader(_ rawBody: Data) -> (dictStr: String, hasStream: Bool)? {
+        rawBody.withUnsafeBytes { rawPtr in
+            let bytes = rawPtr.bindMemory(to: UInt8.self)
+            let (dictEnd, contentStart) = locateStreamHeader(in: bytes)
+            if dictEnd > 0, contentStart != nil {
+                guard let dictStr = String(bytes: bytes[0..<dictEnd], encoding: .isoLatin1) else { return nil }
+                return (dictStr + "\n", true)
+            }
+            guard let fullStr = String(data: rawBody, encoding: .isoLatin1) else { return nil }
+            return (fullStr, false)
         }
-        guard let dictStr = String(bytes: bytes[0..<dictEnd], encoding: .isoLatin1) else { return nil }
+    }
 
-        // 优先采用直接整数 /Length N（排除 /Length N 0 R 间接引用），100% 保护末尾恰好为 0x0D 的二进制负载
-        if let directLen = parseDirectStreamLength(dictStr),
-           directLen > 0,
-           contentStart + directLen <= eRange.lowerBound {
-            return (dictStr + "\n", Data(bytes[contentStart..<(contentStart + directLen)]))
-        }
+    /// 精确切分 PDF 流对象：先配对跳过顶层字典 `<< ... >>`（忽略括号字符串内的 `"stream"` 字样），
+    /// 仅在 `>>` 之后紧邻空白处匹配 `stream`，并优先按直接整数 `/Length N` 切片避免误删末字节 `0x0D`
+    private static func splitStreamObject(_ rawBody: Data) -> (dictStr: String, streamBytes: Data)? {
+        rawBody.withUnsafeBytes { rawPtr in
+            let bytes = rawPtr.bindMemory(to: UInt8.self)
+            let n = bytes.count
+            let (dictEnd, optStart) = locateStreamHeader(in: bytes)
+            guard dictEnd > 0, let contentStart = optStart else { return nil }
 
-        // 仅剥离 endstream 前的单个 EOL（成对 \r\n 或单个 \n/\r）
-        var contentEnd = eRange.lowerBound
-        if contentEnd >= contentStart + 2 && bytes[contentEnd - 2] == 0x0D && bytes[contentEnd - 1] == 0x0A {
-            contentEnd -= 2
-        } else if contentEnd > contentStart && (bytes[contentEnd - 1] == 0x0A || bytes[contentEnd - 1] == 0x0D) {
-            contentEnd -= 1
+            let endStreamMarker = Data("endstream".utf8)
+            let baseIdx = rawBody.startIndex
+            guard let eRange = rawBody.range(
+                of: endStreamMarker,
+                options: .backwards,
+                in: (baseIdx + contentStart)..<(baseIdx + n)
+            ) else {
+                return nil
+            }
+            let eOffset = eRange.lowerBound - baseIdx
+            guard let dictStr = String(bytes: bytes[0..<dictEnd], encoding: .isoLatin1) else { return nil }
+
+            // 优先采用直接整数 /Length N（排除 /Length N 0 R 间接引用），100% 保护末尾恰好为 0x0D 的二进制负载
+            if let directLen = parseDirectStreamLength(dictStr),
+               directLen > 0,
+               contentStart + directLen <= eOffset {
+                return (dictStr + "\n", Data(bytes[contentStart..<(contentStart + directLen)]))
+            }
+
+            // 仅剥离 endstream 前的单个 EOL（成对 \r\n 或单个 \n/\r）
+            var contentEnd = eOffset
+            if contentEnd >= contentStart + 2 && bytes[contentEnd - 2] == 0x0D && bytes[contentEnd - 1] == 0x0A {
+                contentEnd -= 2
+            } else if contentEnd > contentStart && (bytes[contentEnd - 1] == 0x0A || bytes[contentEnd - 1] == 0x0D) {
+                contentEnd -= 1
+            }
+            guard contentEnd > contentStart else { return nil }
+            return (dictStr + "\n", Data(bytes[contentStart..<contentEnd]))
         }
-        guard contentEnd > contentStart else { return nil }
-        return (dictStr + "\n", Data(bytes[contentStart..<contentEnd]))
     }
 
     private static func parseDirectStreamLength(_ dictStr: String) -> Int? {
-        guard let regex = try? NSRegularExpression(pattern: "/Length\\s+(\\d+)(?!\\s+\\d+\\s+R)", options: []) else {
+        guard let regex = directStreamLengthRegex else {
             return nil
         }
         let ns = dictStr as NSString
@@ -532,17 +585,10 @@ public enum PDFWatermarkCleaner {
         return Int(ns.substring(with: m.range(at: 1)))
     }
 
-    private static func extractHeaderDictString(from rawBody: Data) -> String? {
-        if let split = splitStreamObject(rawBody) {
-            return split.dictStr
-        }
-        return String(data: rawBody, encoding: .isoLatin1)
-    }
-
     private static func parseIndirectObjects(from data: Data, latin: String, upTo endIndex: String.Index) -> [PDFIndirectObject] {
         let prefix = String(latin[..<endIndex])
         let nsPrefix = prefix as NSString
-        guard let regex = try? NSRegularExpression(pattern: "(?m)^(\\d+)\\s+(\\d+)\\s+obj\\b", options: []) else {
+        guard let regex = indirectObjectHeaderRegex else {
             return []
         }
         let matches = regex.matches(in: prefix, options: [], range: NSRange(location: 0, length: nsPrefix.length))
@@ -575,8 +621,8 @@ public enum PDFWatermarkCleaner {
     }
 
     private static func isLowAlphaExtGState(_ dictStr: String) -> Bool {
-        guard dictStr.contains("/ca") || dictStr.contains("/CA") else { return false }
-        guard let regex = try? NSRegularExpression(pattern: "/ca\\s+([0-9]*\\.?[0-9]+)", options: []) else {
+        guard dictStr.contains("/ca") || dictStr.contains("/CA"),
+              let regex = lowAlphaExtGStateRegex else {
             return false
         }
         let ns = dictStr as NSString
@@ -620,7 +666,7 @@ public enum PDFWatermarkCleaner {
             guard let endIdx = findMatchingDictEnd(in: tail, from: tail.startIndex) else { return nil }
             return String(tail[..<endIdx])
         }
-        if let regex = try? NSRegularExpression(pattern: "^(\\d+)\\s+\\d+\\s+R\\b", options: []) {
+        if let regex = leadingIndirectRefRegex {
             let ns = tail as NSString
             if let m = regex.firstMatch(in: tail, options: [], range: NSRange(location: 0, length: min(ns.length, 40))),
                let objNum = Int(ns.substring(with: m.range(at: 1))) {
@@ -654,8 +700,7 @@ public enum PDFWatermarkCleaner {
     }
 
     private static func collectResourceNamesInDict(_ dictStr: String, targetObjNums: Set<Int>) -> Set<String> {
-        guard !targetObjNums.isEmpty,
-              let refRegex = try? NSRegularExpression(pattern: "(/[A-Za-z0-9_\\.\\-]+)\\s+(\\d+)\\s+0\\s+R", options: []) else {
+        guard !targetObjNums.isEmpty, let refRegex = resourceRefRegex else {
             return []
         }
         var names = Set<String>()
@@ -669,38 +714,29 @@ public enum PDFWatermarkCleaner {
         return names
     }
 
-    private static func collectResourceNames(
-        objects: [PDFIndirectObject],
+    private static func collectGlobalResourceNames(
+        objectDictMap: [Int: String],
         sectionKey: String,
         targetObjNums: Set<Int>
     ) -> Set<String> {
         guard !targetObjNums.isEmpty else { return [] }
         var names = Set<String>()
-        guard let refRegex = try? NSRegularExpression(pattern: "(/[A-Za-z0-9_\\.\\-]+)\\s+(\\d+)\\s+0\\s+R", options: []) else {
-            return []
-        }
-        for obj in objects {
-            guard let s = extractHeaderDictString(from: obj.rawBody),
-                  s.contains(sectionKey) else { continue }
-            let ns = s as NSString
-            for m in refRegex.matches(in: s, options: [], range: NSRange(location: 0, length: ns.length)) {
-                let refNum = Int(ns.substring(with: m.range(at: 2))) ?? -1
-                if targetObjNums.contains(refNum) {
-                    names.insert(ns.substring(with: m.range(at: 1)))
-                }
-            }
+        for s in objectDictMap.values where s.contains(sectionKey) {
+            names.formUnion(collectResourceNamesInDict(s, targetObjNums: targetObjNums))
         }
         return names
     }
 
     private static func findInlineLowAlphaGSNames(in s: String) -> Set<String> {
         var names = Set<String>()
-        guard let regex = try? NSRegularExpression(pattern: "(/[A-Za-z0-9_\\.\\-]+)\\s*<<[^>]*?/ca\\s+([0-9]*\\.?[0-9]+)[^>]*?>>", options: [.dotMatchesLineSeparators]) else {
+        // 使用 <<[^<>]*>> 严禁跨越嵌套 <<（防误吞外层 /ExtGState），并交由 isLowAlphaExtGState 遍历字典内全部 /ca 与 /CA（防 /CA 1 /ca 0.2 顺序漏检）
+        guard let regex = inlineLowAlphaGSRegex else {
             return []
         }
         let ns = s as NSString
         for m in regex.matches(in: s, options: [], range: NSRange(location: 0, length: ns.length)) {
-            if let val = Double(ns.substring(with: m.range(at: 2))), val > 0.001 && val < 0.45 {
+            let dictBody = ns.substring(with: m.range(at: 2))
+            if isLowAlphaExtGState(dictBody) {
                 names.insert(ns.substring(with: m.range(at: 1)))
             }
         }
@@ -708,10 +744,7 @@ public enum PDFWatermarkCleaner {
     }
 
     private static func hasRotatedDictMatrix(_ dictStr: String) -> Bool {
-        guard let regex = try? NSRegularExpression(
-            pattern: "/Matrix\\s*\\[\\s*([-+]?[0-9]*\\.?[0-9]+)\\s+([-+]?[0-9]*\\.?[0-9]+)\\s+([-+]?[0-9]*\\.?[0-9]+)\\s+([-+]?[0-9]*\\.?[0-9]+)",
-            options: []
-        ) else {
+        guard let regex = dictMatrixRegex else {
             return false
         }
         let ns = dictStr as NSString
@@ -865,7 +898,7 @@ public enum PDFWatermarkCleaner {
 
     private static func rebuildStreamObjectBytes(dictStr: String, streamBytes: Data) -> Data? {
         var newDictStr = dictStr
-        if let lenRegex = try? NSRegularExpression(pattern: "/Length\\s+(?:\\d+\\s+\\d+\\s+R|\\d+)", options: []) {
+        if let lenRegex = streamLengthReplaceRegex {
             newDictStr = lenRegex.stringByReplacingMatches(
                 in: newDictStr,
                 options: [],
@@ -938,7 +971,8 @@ public enum PDFWatermarkCleaner {
                 let byteStart = tokens[startTokIdx].start
                 let byteEnd = tokens[idx].end
                 let alreadyErased = eraseRanges.contains { byteStart >= $0.0 && byteEnd <= $0.1 }
-                if alreadyErased { continue }
+                let containsErasedChild = eraseRanges.contains { $0.0 >= byteStart && $0.1 <= byteEnd }
+                if alreadyErased || containsErasedChild { continue }
                 if isPureTextWatermarkQBlock(tokens: tokens, startIdx: startTokIdx, endIdx: idx, lowAlphaGSNames: lowAlphaGSNames)
                     || isWatermarkXObjectQBlock(
                         tokens: tokens,
@@ -1041,10 +1075,7 @@ public enum PDFWatermarkCleaner {
     }
 
     private static func stripEmptyActualTextSpans(_ text: String) -> String {
-        guard let regex = try? NSRegularExpression(
-            pattern: "/Span\\s*<<[^>]*?/ActualText[^>]*?>>\\s*BDC\\s*EMC",
-            options: [.dotMatchesLineSeparators]
-        ) else {
+        guard let regex = emptyActualTextSpanRegex else {
             return text
         }
         let ns = text as NSString
@@ -1056,7 +1087,8 @@ public enum PDFWatermarkCleaner {
         )
     }
 
-    /// 严格判定：只有「包含文字 BT..ET、不含任何路径描边/填充/图像 Do、且在首个文字绘制之前就设定了斜向旋转或低透明度 GS」的 q...Q 块才视为水印
+    /// 严格判定：只有「包含文字 BT..ET、不含任何路径描边/填充/图像 Do、且在当前层首个文字绘制之前就设定了斜向旋转或低透明度 GS」的 q...Q 块才视为水印
+    /// 注意追踪嵌套 qDepth：内层 q...Q 结束后状态已恢复，绝不把内层水印的 gs/cm 误当成外层整页状态！
     private static func isPureTextWatermarkQBlock(
         tokens: [Token],
         startIdx: Int,
@@ -1067,11 +1099,16 @@ public enum PDFWatermarkCleaner {
         var firstBTIdx: Int? = nil
         var hasNonTextDrawing = false
         var hasLowAlphaBeforeFirstBT = false
+        var qDepth = 0
 
         for i in (startIdx + 1)..<endIdx {
             let t = tokens[i]
             if t.isStringOrComment { continue }
             switch t.text {
+            case "q":
+                qDepth += 1
+            case "Q":
+                qDepth = max(0, qDepth - 1)
             case "BT":
                 hasText = true
                 if firstBTIdx == nil { firstBTIdx = i }
@@ -1080,7 +1117,7 @@ public enum PDFWatermarkCleaner {
             case "S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "re", "Do", "BI", "sh":
                 hasNonTextDrawing = true
             case "gs":
-                if firstBTIdx == nil && i > startIdx && lowAlphaGSNames.contains(tokens[i - 1].text) {
+                if qDepth == 0 && firstBTIdx == nil && i > startIdx && lowAlphaGSNames.contains(tokens[i - 1].text) {
                     hasLowAlphaBeforeFirstBT = true
                 }
             default:
@@ -1090,7 +1127,7 @@ public enum PDFWatermarkCleaner {
 
         guard hasText && !hasNonTextDrawing, let btIdx = firstBTIdx else { return false }
         if hasLowAlphaBeforeFirstBT { return true }
-        if hasRotatedMatrix(tokens: tokens, startIdx: startIdx, endIdx: btIdx, operatorName: "cm") { return true }
+        if hasRotatedMatrix(tokens: tokens, startIdx: startIdx, endIdx: btIdx, operatorName: "cm", topLevelQOnly: true) { return true }
         if hasRotatedMatrix(tokens: tokens, startIdx: startIdx, endIdx: endIdx, operatorName: "Tm") {
             let btCount = ((startIdx + 1)..<endIdx).filter { !tokens[$0].isStringOrComment && tokens[$0].text == "BT" }.count
             if btCount == 1 { return true }
@@ -1098,7 +1135,7 @@ public enum PDFWatermarkCleaner {
         return false
     }
 
-    /// 严格判定：仅包含 Do 调用（无正文 BT、无路径绘图），且在首个 Do 前设置了低透明度 GS，或对 Form XObject 设置了斜向旋转 cm
+    /// 严格判定：仅包含 Do 调用（无正文 BT、无路径绘图），且在当前层首个 Do 前设置了低透明度 GS，或对 Form XObject 设置了斜向旋转 cm
     private static func isWatermarkXObjectQBlock(
         tokens: [Token],
         startIdx: Int,
@@ -1109,11 +1146,16 @@ public enum PDFWatermarkCleaner {
         var firstDoIdx: Int? = nil
         var doTargets: [String] = []
         var hasLowAlphaBeforeFirstDo = false
+        var qDepth = 0
 
         for i in (startIdx + 1)..<endIdx {
             let t = tokens[i]
             if t.isStringOrComment { continue }
             switch t.text {
+            case "q":
+                qDepth += 1
+            case "Q":
+                qDepth = max(0, qDepth - 1)
             case "Do":
                 if firstDoIdx == nil { firstDoIdx = i }
                 if i > startIdx {
@@ -1122,7 +1164,7 @@ public enum PDFWatermarkCleaner {
             case "BT", "S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "re", "BI", "sh":
                 return false
             case "gs":
-                if firstDoIdx == nil && i > startIdx && lowAlphaGSNames.contains(tokens[i - 1].text) {
+                if qDepth == 0 && firstDoIdx == nil && i > startIdx && lowAlphaGSNames.contains(tokens[i - 1].text) {
                     hasLowAlphaBeforeFirstDo = true
                 }
             default:
@@ -1133,7 +1175,7 @@ public enum PDFWatermarkCleaner {
         guard let doIdx = firstDoIdx, !doTargets.isEmpty else { return false }
         if hasLowAlphaBeforeFirstDo { return true }
         let allForms = doTargets.allSatisfy { formXObjectNames.contains($0) }
-        if allForms && hasRotatedMatrix(tokens: tokens, startIdx: startIdx, endIdx: doIdx, operatorName: "cm") {
+        if allForms && hasRotatedMatrix(tokens: tokens, startIdx: startIdx, endIdx: doIdx, operatorName: "cm", topLevelQOnly: true) {
             return true
         }
         return false
@@ -1169,10 +1211,23 @@ public enum PDFWatermarkCleaner {
         return tmCount > 0 && !sawTextBeforeTm
     }
 
-    private static func hasRotatedMatrix(tokens: [Token], startIdx: Int, endIdx: Int, operatorName: String) -> Bool {
+    private static func hasRotatedMatrix(
+        tokens: [Token],
+        startIdx: Int,
+        endIdx: Int,
+        operatorName: String,
+        topLevelQOnly: Bool = false
+    ) -> Bool {
         guard endIdx - startIdx >= 7 else { return false }
-        for i in (startIdx + 6)..<endIdx {
-            guard !tokens[i].isStringOrComment && tokens[i].text == operatorName else { continue }
+        var qDepth = 0
+        for i in (startIdx + 1)..<endIdx {
+            let tok = tokens[i]
+            if tok.isStringOrComment { continue }
+            if topLevelQOnly {
+                if tok.text == "q" { qDepth += 1; continue }
+                if tok.text == "Q" { qDepth = max(0, qDepth - 1); continue }
+            }
+            guard (!topLevelQOnly || qDepth == 0), i >= startIdx + 6, tok.text == operatorName else { continue }
             if let a = Double(tokens[i - 6].text),
                let b = Double(tokens[i - 5].text),
                let c = Double(tokens[i - 4].text),
@@ -1190,10 +1245,8 @@ public enum PDFWatermarkCleaner {
     // MARK: - 第三层：内嵌光栅图像（截图/扫描 PDF）智能浅色水印清洗
 
     private static func hasInlineImageSequence(in contentText: String) -> Bool {
-        guard contentText.contains("BI") && contentText.contains("ID") && contentText.contains("EI") else {
-            return false
-        }
-        guard let regex = try? NSRegularExpression(pattern: "(?:^|[\\s\\]])BI[\\s/]", options: []) else {
+        guard contentText.contains("BI") && contentText.contains("ID") && contentText.contains("EI"),
+              let regex = inlineImageStartRegex else {
             return false
         }
         let ns = contentText as NSString
@@ -1221,7 +1274,8 @@ public enum PDFWatermarkCleaner {
         guard let width = parseIntDictValue(dictStr, key: "/Width"),
               let height = parseIntDictValue(dictStr, key: "/Height"),
               width >= 120, height >= 80,
-              width * height <= 12_000_000 else {
+              width <= 12_000_000, height <= 12_000_000,
+              Double(width) * Double(height) <= 12_000_000 else {
             return nil
         }
 
@@ -1288,23 +1342,30 @@ public enum PDFWatermarkCleaner {
 
         if dictIsGray || imgModel == .monochrome {
             guard dictIsGray || !dictStr.contains("/DeviceRGB") else { return nil }
-            var gray = [UInt8](repeating: 255, count: pixelCount)
             let grayCS = CGColorSpaceCreateDeviceGray()
+            // 使用 CGContext 自托管缓冲（data: nil），彻底杜绝 -O 优化下 &array 临时指针逃逸引发 Use-After-Free
             guard let ctx = CGContext(
-                data: &gray,
+                data: nil,
                 width: width,
                 height: height,
                 bitsPerComponent: 8,
                 bytesPerRow: width,
                 space: grayCS,
                 bitmapInfo: CGImageAlphaInfo.none.rawValue
-            ) else {
+            ), let ctxData = ctx.data else {
                 return nil
             }
             ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+            let ctxBytes = ctxData.assumingMemoryBound(to: UInt8.self)
+            var gray = Array(UnsafeBufferPointer(start: ctxBytes, count: pixelCount))
 
             guard cleanRasterDocumentWatermark(pixels: &gray, width: width, height: height, channels: 1) else {
                 return nil
+            }
+            gray.withUnsafeBytes { srcBuf in
+                if let base = srcBuf.baseAddress {
+                    memcpy(ctxData, base, pixelCount)
+                }
             }
             guard let outCGImage = ctx.makeImage() else { return nil }
             let outJPEG = NSMutableData()
@@ -1320,26 +1381,26 @@ public enum PDFWatermarkCleaner {
         // 非 RGB（如 CMYK / Lab）直接跳过，避免通道数不匹配导致花屏/反色
         guard imgModel == .rgb else { return nil }
 
-        var rgba = [UInt8](repeating: 255, count: pixelCount * 4)
         let cs = CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
-            data: &rgba,
+            data: nil,
             width: width,
             height: height,
             bitsPerComponent: 8,
             bytesPerRow: width * 4,
             space: cs,
             bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-        ) else {
+        ), let ctxData = ctx.data else {
             return nil
         }
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
 
+        let rgbaPtr = ctxData.assumingMemoryBound(to: UInt8.self)
         var rgb = [UInt8](repeating: 255, count: pixelCount * 3)
         for i in 0..<pixelCount {
-            rgb[i * 3] = rgba[i * 4]
-            rgb[i * 3 + 1] = rgba[i * 4 + 1]
-            rgb[i * 3 + 2] = rgba[i * 4 + 2]
+            rgb[i * 3] = rgbaPtr[i * 4]
+            rgb[i * 3 + 1] = rgbaPtr[i * 4 + 1]
+            rgb[i * 3 + 2] = rgbaPtr[i * 4 + 2]
         }
 
         guard cleanRasterDocumentWatermark(pixels: &rgb, width: width, height: height, channels: 3) else {
@@ -1347,10 +1408,10 @@ public enum PDFWatermarkCleaner {
         }
 
         for i in 0..<pixelCount {
-            rgba[i * 4] = rgb[i * 3]
-            rgba[i * 4 + 1] = rgb[i * 3 + 1]
-            rgba[i * 4 + 2] = rgb[i * 3 + 2]
-            rgba[i * 4 + 3] = 255
+            rgbaPtr[i * 4] = rgb[i * 3]
+            rgbaPtr[i * 4 + 1] = rgb[i * 3 + 1]
+            rgbaPtr[i * 4 + 2] = rgb[i * 3 + 2]
+            rgbaPtr[i * 4 + 3] = 255
         }
         guard let outCGImage = ctx.makeImage() else { return nil }
         let outJPEG = NSMutableData()
@@ -1365,15 +1426,41 @@ public enum PDFWatermarkCleaner {
     }
 
     private static func parseIntDictValue(_ dictStr: String, key: String) -> Int? {
-        let escaped = NSRegularExpression.escapedPattern(for: key)
-        guard let regex = try? NSRegularExpression(pattern: "\(escaped)\\s+(\\d+)", options: []) else {
-            return nil
+        let utf8 = dictStr.utf8
+        var searchStart = dictStr.startIndex
+        while let r = dictStr.range(of: key, range: searchStart..<dictStr.endIndex) {
+            var idx = r.upperBound.samePosition(in: utf8) ?? utf8.endIndex
+            var sawSpace = false
+            // 按字节检查 PDF 空白（含 Windows PDF 常见的 \r\n），避免 Swift Character 将 "\r\n" 合并为单一扩展字形簇导致漏判
+            while idx < utf8.endIndex {
+                let b = utf8[idx]
+                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0C || b == 0x00 {
+                    sawSpace = true
+                    idx = utf8.index(after: idx)
+                } else {
+                    break
+                }
+            }
+            if sawSpace {
+                let digitStart = idx
+                var value = 0
+                var hasDigit = false
+                while idx < utf8.endIndex {
+                    let b = utf8[idx]
+                    guard b >= 0x30 && b <= 0x39 else { break }
+                    let d = Int(b - 0x30)
+                    guard value <= (Int.max - d) / 10 else { return nil }
+                    value = value * 10 + d
+                    hasDigit = true
+                    idx = utf8.index(after: idx)
+                }
+                if hasDigit && idx > digitStart {
+                    return value
+                }
+            }
+            searchStart = r.upperBound
         }
-        let ns = dictStr as NSString
-        guard let m = regex.firstMatch(in: dictStr, options: [], range: NSRange(location: 0, length: ns.length)) else {
-            return nil
-        }
-        return Int(ns.substring(with: m.range(at: 1)))
+        return nil
     }
 
     /// 白底文档光栅图像浅色水印精准清洗算法：

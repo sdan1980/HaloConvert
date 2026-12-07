@@ -136,7 +136,7 @@ struct MenuBarPopoverView: View {
                 .foregroundColor(.secondary)
             enginePill(L10n.t("原生", "Native"), active: true)
             enginePill("Word", active: settings.officeEnginePreference == .microsoftWord && coordinator.detectedEngines.hasMicrosoftWord)
-            enginePill("LibreOffice", active: coordinator.detectedEngines.hasLibreOffice)
+            enginePill("LibreOffice", active: settings.officeEnginePreference == .autoBest && coordinator.detectedEngines.hasLibreOffice)
             enginePill("FFmpeg", active: coordinator.detectedEngines.hasFFmpeg)
             Spacer()
         }
@@ -296,9 +296,15 @@ private struct HistoryItemRow: View {
         return Color.green
     }
 
+    private static let shortDateFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "MM-dd HH:mm"
+        return fmt
+    }()
+
     private func relativeTimeString(from date: Date) -> String {
-        let sec = Int(Date().timeIntervalSince(date))
-        if sec < 45 { return L10n.t("刚刚", "Just now") }
+        let sec = max(0, Int(Date().timeIntervalSince(date)))
+        if sec < 60 { return L10n.t("刚刚", "Just now") }
         if sec < 3600 {
             let mins = sec / 60
             return L10n.plural(mins, zh: "\(mins) 分钟前", enSingular: "1m ago", enPlural: "\(mins)m ago")
@@ -307,9 +313,7 @@ private struct HistoryItemRow: View {
             let hrs = sec / 3600
             return L10n.plural(hrs, zh: "\(hrs) 小时前", enSingular: "1h ago", enPlural: "\(hrs)h ago")
         }
-        let fmt = DateFormatter()
-        fmt.dateFormat = "MM-dd HH:mm"
-        return fmt.string(from: date)
+        return Self.shortDateFormatter.string(from: date)
     }
 }
 

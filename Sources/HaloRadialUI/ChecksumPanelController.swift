@@ -354,10 +354,14 @@ private struct ChecksumPanelView: View {
         .padding(.top, 2)
     }
 
-    private func formatByteCount(_ bytes: Int64) -> String {
+    private static let decimalFormatter: NumberFormatter = {
         let formatter = NumberFormatter()
         formatter.numberStyle = .decimal
-        return formatter.string(from: NSNumber(value: bytes)) ?? "\(bytes)"
+        return formatter
+    }()
+
+    private func formatByteCount(_ bytes: Int64) -> String {
+        Self.decimalFormatter.string(from: NSNumber(value: bytes)) ?? "\(bytes)"
     }
 }
 

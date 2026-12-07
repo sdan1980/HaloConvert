@@ -23,20 +23,12 @@ public enum AppLanguage: String, CaseIterable, Codable, Identifiable {
 /// 零依赖、线程安全的多语言本地化引擎（兼容 macOS 11+ / Swift 5.3+）
 public enum L10n {
     private static let lock = NSLock()
-    private static var currentSetting: AppLanguage = .system
     private static var cachedEffective: AppLanguage = resolveEffectiveLanguage(for: .system)
 
     public static func setLanguage(_ language: AppLanguage) {
         lock.lock()
-        currentSetting = language
         cachedEffective = resolveEffectiveLanguage(for: language)
         lock.unlock()
-    }
-
-    public static var currentLanguage: AppLanguage {
-        lock.lock()
-        defer { lock.unlock() }
-        return currentSetting
     }
 
     public static var effectiveLanguage: AppLanguage {

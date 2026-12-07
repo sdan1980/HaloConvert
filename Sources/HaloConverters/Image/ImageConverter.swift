@@ -278,90 +278,6 @@ public enum ImagePipeline {
         try data.write(to: url, options: .atomic)
     }
 
-    /// 拼接多张图片为竖向或横向长图
-    public static func stitch(images: [CGImage], vertical: Bool) throws -> CGImage {
-        guard !images.isEmpty else {
-            throw ConversionError.invalidInput("没有可拼接的图片")
-        }
-        let targetWidth: Int
-        let targetHeight: Int
-        var drawRects: [(CGImage, CGRect)] = []
-
-        if vertical {
-            let maxW = images.map { $0.width }.max() ?? 1
-            var totalH = 0
-            var scaledHeights: [Int] = []
-            for img in images {
-                let h = max(1, Int((Double(img.height) * Double(maxW) / Double(max(1, img.width))).rounded()))
-                scaledHeights.append(h)
-                totalH += h
-            }
-            targetWidth = maxW
-            targetHeight = totalH
-
-            // CGContext 坐标系原点在左下角，第一张图放在最顶部
-            var cursorY = totalH
-            for (img, h) in zip(images, scaledHeights) {
-                cursorY -= h
-                drawRects.append((img, CGRect(x: 0, y: cursorY, width: maxW, height: h)))
-            }
-        } else {
-            let maxH = images.map { $0.height }.max() ?? 1
-            var totalW = 0
-            var cursorX = 0
-            for img in images {
-                let w = max(1, Int((Double(img.width) * Double(maxH) / Double(max(1, img.height))).rounded()))
-                drawRects.append((img, CGRect(x: cursorX, y: 0, width: w, height: maxH)))
-                cursorX += w
-                totalW += w
-            }
-            targetWidth = totalW
-            targetHeight = maxH
-        }
-
-        // 防止极端超大画布撑爆内存，限制总像素边长
-        let maxCanvasSide = 16000
-        let scale: CGFloat
-        if max(targetWidth, targetHeight) > maxCanvasSide {
-            scale = CGFloat(maxCanvasSide) / CGFloat(max(targetWidth, targetHeight))
-        } else {
-            scale = 1.0
-        }
-
-        let finalW = max(1, Int((CGFloat(targetWidth) * scale).rounded()))
-        let finalH = max(1, Int((CGFloat(targetHeight) * scale).rounded()))
-
-        guard let ctx = CGContext(
-            data: nil,
-            width: finalW,
-            height: finalH,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            throw ConversionError.conversionFailed("无法创建长图拼接画布（尺寸过大）")
-        }
-        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-        ctx.fill(CGRect(x: 0, y: 0, width: finalW, height: finalH))
-        ctx.interpolationQuality = .high
-
-        for (img, rect) in drawRects {
-            let scaledRect = CGRect(
-                x: rect.origin.x * scale,
-                y: rect.origin.y * scale,
-                width: rect.width * scale,
-                height: rect.height * scale
-            )
-            ctx.draw(img, in: scaledRect)
-        }
-
-        guard let result = ctx.makeImage() else {
-            throw ConversionError.conversionFailed("生成拼接长图失败")
-        }
-        return result
-    }
-
     /// 两遍流式拼接多张图片为竖向或横向长图（第一遍仅读尺寸元数据，第二遍逐张在 autoreleasepool 中解码绘制后立即释放，彻底杜绝数十张大图 OOM）
     public static func stitchStreaming(
         urls: [URL],
@@ -601,7 +517,6 @@ public enum ImagePipeline {
 /// 独立图片转换器模块（支持单图转换、单图转 PDF、圈选多图合并 PDF、批量转格式、拼长图）
 public final class ImageConverter: FileConverter {
     public let converterID = "image"
-    public let displayName = "图片转换模块"
 
     public init() {}
 
@@ -790,7 +705,9 @@ public final class ImageConverter: FileConverter {
                 converterID: converterID,
                 operationID: operation,
                 targetFormat: format,
-                titlePrefix: operation == "batchFormat" ? "批量转 \(label)" : "转为 \(label)"
+                titlePrefix: operation == "batchFormat"
+                    ? L10n.t("批量转 \(label)", "Batch to \(label)")
+                    : L10n.t("转为 \(label)", "Convert to \(label)")
             )
         )
     }
@@ -890,6 +807,9 @@ public final class ImageConverter: FileConverter {
                     }
                 }
                 throw error
+            }
+            if createdSubfolder {
+                OutputPathResolver.confirmOutputDirectory(outDir)
             }
             progress(1.0, "全部转换完成")
             return ConversionResult(

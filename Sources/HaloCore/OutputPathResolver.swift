@@ -134,6 +134,14 @@ public struct OutputPathResolver {
         }
     }
 
+    /// 多文件任务成功交付后将目录移出回滚登记集合（既防长期常驻内存增长，也确保已交付目录永不被误回滚）
+    public static func confirmOutputDirectory(_ directory: URL) {
+        let key = directory.standardizedFileURL.path
+        lock.lock()
+        createdDirectories.remove(key)
+        lock.unlock()
+    }
+
     /// 失败回滚：删除半成品临时文件，或仅清理经 uniqueOutputFolder 登记新建的输出子文件夹
     public static func rollbackFailedOutput(stagedURL: URL? = nil, finalURL: URL? = nil, createdDirectory: URL? = nil) {
         let fm = FileManager.default

@@ -66,8 +66,8 @@ public struct FileClassifier {
         return .unsupported
     }
 
-    /// 生成中心圆孔徽章展示信息（徽标短码、主标题、副标题、主题色十六进制）
-    public static func hubSummary(for urls: [URL]) -> (badge: String, title: String, subtitle: String, accentHex: String) {
+    /// 生成中心圆孔徽章展示信息（徽标短码、主标题、副标题、主题色十六进制；超大批量可传 includeSize=false 先秒出占位再后台统计大小）
+    public static func hubSummary(for urls: [URL], includeSize: Bool = true) -> (badge: String, title: String, subtitle: String, accentHex: String) {
         let files = urls.filter { !$0.hasDirectoryPath }
         let kind = classify(urls: files)
         guard let first = files.first else {
@@ -75,7 +75,7 @@ public struct FileClassifier {
         }
 
         if files.count > 1 {
-            let totalSize = formattedTotalSize(urls: files)
+            let totalSize = includeSize ? formattedTotalSize(urls: files) : ""
             switch kind {
             case .multipleImages:
                 return (
@@ -95,7 +95,9 @@ public struct FileClassifier {
                 return (
                     "×\(files.count)",
                     L10n.plural(files.count, zh: "\(files.count) 个文件", enSingular: "1 File", enPlural: "\(files.count) Files"),
-                    totalSize.isEmpty ? L10n.t("暂不支持混选", "Mixed Selection") : totalSize,
+                    totalSize.isEmpty
+                        ? (includeSize ? L10n.t("暂不支持混选", "Mixed Selection") : L10n.t("计算大小中…", "Calculating…"))
+                        : totalSize,
                     "#64748b"
                 )
             }
@@ -103,7 +105,7 @@ public struct FileClassifier {
 
         let name = first.lastPathComponent
         let ext = first.pathExtension.uppercased()
-        let sizeText = formattedFileSize(url: first)
+        let sizeText = includeSize ? formattedFileSize(url: first) : ""
 
         switch kind {
         case .singleImage:

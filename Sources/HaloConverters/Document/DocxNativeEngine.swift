@@ -29,40 +29,6 @@ public enum DocxNativeEngine {
         cancellationToken: CancellationToken? = nil
     ) throws {
         try cancellationToken?.throwIfCancelled()
-        let fm = FileManager.default
-        let tempRoot = fm.temporaryDirectory.appendingPathComponent("HaloDocx_\(UUID().uuidString)", isDirectory: true)
-        defer { try? fm.removeItem(at: tempRoot) }
-
-        let relsDir = tempRoot.appendingPathComponent("_rels", isDirectory: true)
-        let wordDir = tempRoot.appendingPathComponent("word", isDirectory: true)
-        let wordRelsDir = wordDir.appendingPathComponent("_rels", isDirectory: true)
-
-        try fm.createDirectory(at: relsDir, withIntermediateDirectories: true, attributes: nil)
-        try fm.createDirectory(at: wordRelsDir, withIntermediateDirectories: true, attributes: nil)
-
-        let contentTypes = """
-        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-          <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-          <Default Extension="xml" ContentType="application/xml"/>
-          <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
-          <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
-        </Types>
-        """
-
-        let rootRels = """
-        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
-        </Relationships>
-        """
-
-        let wordRels = """
-        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
-        </Relationships>
-        """
 
         let stylesXML = """
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -112,25 +78,14 @@ public enum DocxNativeEngine {
         </w:document>
         """
 
-        try contentTypes.write(to: tempRoot.appendingPathComponent("[Content_Types].xml"), atomically: true, encoding: .utf8)
-        try rootRels.write(to: relsDir.appendingPathComponent(".rels"), atomically: true, encoding: .utf8)
-        try wordRels.write(to: wordRelsDir.appendingPathComponent("document.xml.rels"), atomically: true, encoding: .utf8)
-        try stylesXML.write(to: wordDir.appendingPathComponent("styles.xml"), atomically: true, encoding: .utf8)
-        try documentXML.write(to: wordDir.appendingPathComponent("document.xml"), atomically: true, encoding: .utf8)
-
-        // 在临时目录内先打包固定名称 output.docx，避免文件名以 "-" 开头触发 zip 参数注入或破坏目标目录
-        let stagedZip = tempRoot.appendingPathComponent("output.docx")
-        let res = try SafeProcessRunner.run(
-            executablePath: "/usr/bin/zip",
-            arguments: ["-q", "-r", stagedZip.path, "[Content_Types].xml", "_rels", "word"],
-            currentDirectoryURL: tempRoot,
+        try packageDocx(
+            stylesXML: stylesXML,
+            documentXML: documentXML,
+            to: destinationURL,
             timeoutSeconds: 15,
+            failureMessage: "封装 .docx 文件失败",
             cancellationToken: cancellationToken
         )
-        guard res.exitCode == 0, fm.fileExists(atPath: stagedZip.path) else {
-            throw ConversionError.conversionFailed("封装 .docx 文件失败")
-        }
-        try OutputPathResolver.commitStagedFile(stagedZip, to: destinationURL)
     }
 
     // MARK: - 1B. 生成支持真表格/合并单元格/底纹/样式的结构化 OpenXML (.docx)
@@ -223,40 +178,6 @@ public enum DocxNativeEngine {
         cancellationToken: CancellationToken? = nil
     ) throws {
         try cancellationToken?.throwIfCancelled()
-        let fm = FileManager.default
-        let tempRoot = fm.temporaryDirectory.appendingPathComponent("HaloDocx_\(UUID().uuidString)", isDirectory: true)
-        defer { try? fm.removeItem(at: tempRoot) }
-
-        let relsDir = tempRoot.appendingPathComponent("_rels", isDirectory: true)
-        let wordDir = tempRoot.appendingPathComponent("word", isDirectory: true)
-        let wordRelsDir = wordDir.appendingPathComponent("_rels", isDirectory: true)
-
-        try fm.createDirectory(at: relsDir, withIntermediateDirectories: true, attributes: nil)
-        try fm.createDirectory(at: wordRelsDir, withIntermediateDirectories: true, attributes: nil)
-
-        let contentTypes = """
-        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-          <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-          <Default Extension="xml" ContentType="application/xml"/>
-          <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
-          <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
-        </Types>
-        """
-
-        let rootRels = """
-        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
-        </Relationships>
-        """
-
-        let wordRels = """
-        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
-        </Relationships>
-        """
 
         let stylesXML = """
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -399,22 +320,76 @@ public enum DocxNativeEngine {
         </w:document>
         """
 
+        try packageDocx(
+            stylesXML: stylesXML,
+            documentXML: documentXML,
+            to: destinationURL,
+            timeoutSeconds: 20,
+            failureMessage: "封装结构化 .docx 文件失败",
+            cancellationToken: cancellationToken
+        )
+    }
+
+    private static func packageDocx(
+        stylesXML: String,
+        documentXML: String,
+        to destinationURL: URL,
+        timeoutSeconds: Double,
+        failureMessage: String,
+        cancellationToken: CancellationToken?
+    ) throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("HaloDocx_\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let relsDir = tempRoot.appendingPathComponent("_rels", isDirectory: true)
+        let wordDir = tempRoot.appendingPathComponent("word", isDirectory: true)
+        let wordRelsDir = wordDir.appendingPathComponent("_rels", isDirectory: true)
+
+        try fm.createDirectory(at: relsDir, withIntermediateDirectories: true, attributes: nil)
+        try fm.createDirectory(at: wordRelsDir, withIntermediateDirectories: true, attributes: nil)
+
+        let contentTypes = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+          <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+          <Default Extension="xml" ContentType="application/xml"/>
+          <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+          <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+        </Types>
+        """
+
+        let rootRels = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+        </Relationships>
+        """
+
+        let wordRels = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+        </Relationships>
+        """
+
         try contentTypes.write(to: tempRoot.appendingPathComponent("[Content_Types].xml"), atomically: true, encoding: .utf8)
         try rootRels.write(to: relsDir.appendingPathComponent(".rels"), atomically: true, encoding: .utf8)
         try wordRels.write(to: wordRelsDir.appendingPathComponent("document.xml.rels"), atomically: true, encoding: .utf8)
         try stylesXML.write(to: wordDir.appendingPathComponent("styles.xml"), atomically: true, encoding: .utf8)
         try documentXML.write(to: wordDir.appendingPathComponent("document.xml"), atomically: true, encoding: .utf8)
 
+        // 在临时目录内先打包固定名称 output.docx，避免文件名以 "-" 开头触发 zip 参数注入或破坏目标目录
         let stagedZip = tempRoot.appendingPathComponent("output.docx")
         let res = try SafeProcessRunner.run(
             executablePath: "/usr/bin/zip",
             arguments: ["-q", "-r", stagedZip.path, "[Content_Types].xml", "_rels", "word"],
             currentDirectoryURL: tempRoot,
-            timeoutSeconds: 20,
+            timeoutSeconds: timeoutSeconds,
             cancellationToken: cancellationToken
         )
         guard res.exitCode == 0, fm.fileExists(atPath: stagedZip.path) else {
-            throw ConversionError.conversionFailed("封装结构化 .docx 文件失败")
+            throw ConversionError.conversionFailed(failureMessage)
         }
         try OutputPathResolver.commitStagedFile(stagedZip, to: destinationURL)
     }
@@ -449,6 +424,25 @@ public enum DocxNativeEngine {
         let safeLink = tempDir.appendingPathComponent("input.docx")
         try fm.createSymbolicLink(at: safeLink, withDestinationURL: url.standardizedFileURL)
 
+        // 防 Zip Bomb（落盘前预检）：先用 `unzip -l` 读取 word/document.xml 声明的未压缩字节数，超 50 MB 立刻拒绝，绝不解盘也绝不喂给 textutil
+        let maxUncompressedXMLBytes: Int64 = 50 * 1024 * 1024
+        if let listRes = try? SafeProcessRunner.run(
+            executablePath: "/usr/bin/unzip",
+            arguments: ["-l", "input.docx", "word/document.xml"],
+            currentDirectoryURL: tempDir,
+            timeoutSeconds: 8,
+            cancellationToken: cancellationToken
+        ), listRes.exitCode == 0,
+           let listOut = String(data: listRes.stdout, encoding: .utf8) {
+            for line in listOut.components(separatedBy: .newlines) where line.contains("word/document.xml") {
+                let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+                if let declaredSize = parts.first.flatMap({ Int64($0) }), declaredSize > maxUncompressedXMLBytes {
+                    throw ConversionError.invalidInput("DOCX 正文 XML 解压大小超过 50 MB 安全上限，已中止解析")
+                }
+            }
+        }
+        try cancellationToken?.throwIfCancelled()
+
         _ = try? SafeProcessRunner.run(
             executablePath: "/usr/bin/unzip",
             arguments: ["-q", "-o", "input.docx", "word/document.xml", "-d", tempDir.path],
@@ -459,11 +453,16 @@ public enum DocxNativeEngine {
         try cancellationToken?.throwIfCancelled()
 
         let docXML = tempDir.appendingPathComponent("word/document.xml")
-        // 防 Zip Bomb：拒绝解压后超过 50 MB 的单 XML
-        let xmlSize = (try? fm.attributesOfItem(atPath: docXML.path)[.size] as? NSNumber)?.int64Value ?? 0
+        if fm.fileExists(atPath: docXML.path) {
+            let xmlSize = (try? fm.attributesOfItem(atPath: docXML.path)[.size] as? NSNumber)?.int64Value ?? 0
+            // 落盘后二次校验实际大小：超限必须直接拒绝，绝不允许回落 textutil 造成二次内存/磁盘爆炸
+            if xmlSize > maxUncompressedXMLBytes {
+                throw ConversionError.invalidInput("DOCX 正文 XML 超过 50 MB 安全上限，已中止解析")
+            }
+        }
         guard fm.fileExists(atPath: docXML.path),
-              xmlSize > 0, xmlSize <= 50 * 1024 * 1024,
-              let data = try? Data(contentsOf: docXML) else {
+              let data = try? Data(contentsOf: docXML),
+              !data.isEmpty else {
             let fallbackText = try extractTextViaTextutil(url: url, cancellationToken: cancellationToken)
             return fallbackText.components(separatedBy: .newlines).map { ParsedParagraph(headingLevel: 0, text: $0) }
         }
@@ -550,10 +549,6 @@ public enum DocxNativeEngine {
         )
     }
 
-    public static func loadRichTextFromWord(url: URL) throws -> NSAttributedString {
-        try loadRichDocumentFromWord(url: url).attributedString
-    }
-
     /// 使用同进程 AppKit TextKit (NSTextView + NSPrintOperation) 高保真导出 PDF：
     /// 完整保留表格边框 (NSTextTable)、内嵌图片 (NSTextAttachment)、颜色、字体、对齐与原始页边距，零外部软件、零弹窗；
     /// 若在无 GUI 环境下不可用则自动无缝降级到后台 CoreText 引擎。
@@ -569,16 +564,6 @@ public enum DocxNativeEngine {
 
         let stagedURL = OutputPathResolver.stagedFileURL(for: destinationURL)
         var committed = false
-        defer {
-            if !committed {
-                OutputPathResolver.rollbackFailedOutput(stagedURL: stagedURL, finalURL: destinationURL)
-            }
-        }
-
-        let contentW = max(200, payload.paperSize.width - payload.leftMargin - payload.rightMargin)
-        let preparedAttr = constrainInlineAttachments(payload.attributedString, maxWidth: contentW)
-        // 为后台 CoreText 降级路径保留独立不可变副本，杜绝超时后与主线程 NSPrintOperation 并发读写同一属性串
-        let fallbackAttr = NSAttributedString(attributedString: preparedAttr)
 
         final class PrintRunState {
             let lock = NSLock()
@@ -588,8 +573,26 @@ public enum DocxNativeEngine {
         }
         let state = PrintRunState()
 
+        let contentW = max(200, payload.paperSize.width - payload.leftMargin - payload.rightMargin)
+        let preparedAttr = constrainInlineAttachments(payload.attributedString, maxWidth: contentW)
+        // 为后台 CoreText 降级路径保留独立不可变副本，杜绝超时后与主线程 NSPrintOperation 并发读写同一属性串
+        let fallbackAttr = NSAttributedString(attributedString: preparedAttr)
+
         // 超长文档（> 60,000 字）直接走 100% 后台 CoreText，避免主线程 NSPrintOperation 长时间冻结 UI
         let canUseMainPrint = (NSApp != nil) && (preparedAttr.length <= 60_000)
+
+        defer {
+            if !committed {
+                state.lock.lock()
+                let mainStillWriting = canUseMainPrint && !state.completed
+                state.lock.unlock()
+                // 若主线程 NSPrintOperation 仍在写 stagedURL，此处只释放 finalURL 保留锁，由主线程收尾时自行删除 stagedURL
+                OutputPathResolver.rollbackFailedOutput(
+                    stagedURL: mainStillWriting ? nil : stagedURL,
+                    finalURL: destinationURL
+                )
+            }
+        }
 
         let runPrintBlock: () -> Void = {
             state.lock.lock()

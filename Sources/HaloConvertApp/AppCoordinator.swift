@@ -211,7 +211,12 @@ final class AppCoordinator: ObservableObject {
         )
         let inputDesc = urls.count == 1
             ? urls[0].lastPathComponent
-            : "\(urls[0].lastPathComponent) 等 \(urls.count) 个文件"
+            : L10n.plural(
+                urls.count - 1,
+                zh: "\(urls[0].lastPathComponent) 等 \(urls.count) 个文件",
+                enSingular: "\(urls[0].lastPathComponent) +1 file",
+                enPlural: "\(urls[0].lastPathComponent) +\(urls.count - 1) files"
+            )
 
         let taskID = UUID()
         hudController.beginTask(
@@ -243,7 +248,7 @@ final class AppCoordinator: ObservableObject {
                     } else {
                         self.hudController.showSuccess(
                             taskID: taskID,
-                            title: "\(action.displayTitle) 完成",
+                            title: L10n.t("\(action.displayTitle) 完成", "\(action.displayTitle) Done"),
                             detail: res.summary,
                             engine: res.engineUsed,
                             revealURL: res.primaryRevealURL
@@ -263,7 +268,7 @@ final class AppCoordinator: ObservableObject {
                     } else {
                         self.hudController.showFailure(
                             taskID: taskID,
-                            title: "\(action.displayTitle) 失败",
+                            title: L10n.t("\(action.displayTitle) 失败", "\(action.displayTitle) Failed"),
                             reason: error.localizedDescription
                         )
                     }
@@ -280,6 +285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let coordinator = AppCoordinator()
     private let instanceLock: SingleInstanceLock
     private var didCleanUp = false
+    private var languageCancellable: AnyCancellable?
 
     init(instanceLock: SingleInstanceLock) {
         self.instanceLock = instanceLock
@@ -346,6 +352,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.contentViewController = NSHostingController(rootView: contentView)
 
         installMainMenu()
+
+        // 语言实时切换时同步重建顶部主菜单并刷新已打开的设置窗口标题
+        languageCancellable = coordinator.settings.$appLanguage
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.installMainMenu()
+                self?.preferencesWindow?.title = L10n.t("HaloConvert 设置", "HaloConvert Settings")
+            }
 
         // 首次启动且未授权时，自动弹出菜单栏引导面板
         if !coordinator.isAccessibilityGranted {

@@ -154,7 +154,6 @@ public typealias ProgressHandler = (Double, String) -> Void
 /// 所有独立转换模块必须遵循的统一协议
 public protocol FileConverter {
     var converterID: String { get }
-    var displayName: String { get }
 
     /// 根据当前选中文件类型返回该转换器贡献的一级菜单节点（若不支持返回空数组）
     func menuNodes(for urls: [URL], kind: InputSelectionKind) -> [ConversionNode]
@@ -250,13 +249,17 @@ public final class ConverterRegistry {
                 finishOnce(.failure(ConversionError.cancelled))
                 return
             }
+            // 在同一把锁内原子校验任务是否尚未被取消移除、标记 started 并进入 runningGroup，彻底消除 cancelAll 竞态窗口
             self.tokenLock.lock()
-            if self.managedTasks[taskID] != nil {
-                self.managedTasks[taskID]?.started = true
+            guard self.managedTasks[taskID] != nil else {
+                self.tokenLock.unlock()
+                finishOnce(.failure(ConversionError.cancelled))
+                return
             }
+            self.managedTasks[taskID]?.started = true
+            self.runningGroup.enter()
             self.tokenLock.unlock()
 
-            self.runningGroup.enter()
             defer {
                 self.tokenLock.lock()
                 self.managedTasks.removeValue(forKey: taskID)

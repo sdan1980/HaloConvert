@@ -35,24 +35,26 @@ public enum PDFUtilities {
 
     /// 计算 PDF 页面在视觉呈现上的真实宽高（综合 cropBox 与 90°/270° 页面旋转）
     public static func visualPageSize(for page: PDFPage) -> CGSize {
-        let cropBox = page.bounds(for: .cropBox)
-        let box = (cropBox.width > 0 && cropBox.height > 0) ? cropBox : page.bounds(for: .mediaBox)
-        let normRot = ((page.rotation % 360) + 360) % 360
-        if normRot == 90 || normRot == 270 {
-            return CGSize(width: box.height, height: box.width)
+        withPDFKitLock {
+            let cropBox = page.bounds(for: .cropBox)
+            let box = (cropBox.width > 0 && cropBox.height > 0) ? cropBox : page.bounds(for: .mediaBox)
+            let normRot = ((page.rotation % 360) + 360) % 360
+            if normRot == 90 || normRot == 270 {
+                return CGSize(width: box.height, height: box.width)
+            }
+            return CGSize(width: box.width, height: box.height)
         }
-        return CGSize(width: box.width, height: box.height)
     }
 
     /// 探测扫描件/图像主导 PDF 页面的真实原生 DPI（通过 CGPDFPage 对象树读取 /Resources -> /XObject -> /Image）
     /// 若页面包含明显矢量文本（非纯扫描件），返回 nil 以使用清晰矢量基准 DPI
     public static func detectSourceImageDPI(for page: PDFPage) -> CGFloat? {
-        let directText = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let directText = withPDFKitLock { (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
         if directText.count >= 25 {
             // 包含真实矢量文本，按矢量清晰度优先
             return nil
         }
-        guard let cgPage = page.pageRef,
+        guard let cgPage = withPDFKitLock({ page.pageRef }),
               let pageDict = cgPage.dictionary else {
             return nil
         }
@@ -313,7 +315,7 @@ public enum PDFUtilities {
 
     /// 抽取单页文字：优先直接读取 PDF 文本层，若几乎无字且启用 OCR 则自动触发 Apple 原生 Vision OCR（支持中英文）
     public static func extractText(from page: PDFPage, enableOCR: Bool) -> (text: String, usedOCR: Bool) {
-        let direct = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let direct = withPDFKitLock { (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
         if direct.count >= 12 || !enableOCR {
             return (direct, false)
         }
@@ -352,7 +354,7 @@ public enum PDFUtilities {
         cancellationToken: CancellationToken? = nil,
         progress: ProgressHandler
     ) throws -> CGImage {
-        let pageCount = doc.pageCount
+        let pageCount = withPDFKitLock { doc.pageCount }
         guard pageCount > 0 else {
             throw ConversionError.invalidInput("PDF 文件页数为 0")
         }
@@ -421,7 +423,7 @@ public enum PDFUtilities {
             try cancellationToken?.throwIfCancelled()
             try autoreleasepool {
                 progress(Double(idx) / Double(pageCount), "流式拼接第 \(idx + 1)/\(pageCount) 页...")
-                guard let page = doc.page(at: idx), sizeCursor < pageSizes.count else { return }
+                guard let page = withPDFKitLock({ doc.page(at: idx) }), sizeCursor < pageSizes.count else { return }
                 let item = pageSizes[sizeCursor]
                 let drawH = scaledHeights[sizeCursor] * globalScale
                 sizeCursor += 1
@@ -446,12 +448,13 @@ public enum PDFUtilities {
         outputDirectory: URL,
         format: String,
         quality: QualityPreset,
+        openedDocument: PDFDocument? = nil,
         cancellationToken: CancellationToken? = nil,
         rollbackPartialOutputsOnFailure: Bool = false,
         progress: ProgressHandler
     ) throws -> [URL] {
-        let doc = try openUnlockedPDF(at: pdfURL)
-        let pageCount = doc.pageCount
+        let doc = try openedDocument ?? openUnlockedPDF(at: pdfURL)
+        let pageCount = withPDFKitLock { doc.pageCount }
         let padWidth = max(2, String(pageCount).count)
         var outputs: [URL] = []
 
@@ -510,7 +513,6 @@ public enum PDFUtilities {
 /// 独立 PDF 转换模块（PDF 转图片/长图、PDF 压缩、多 PDF 合并、PDF 提取纯文本/Markdown）
 public final class PDFConverter: FileConverter {
     public let converterID = "pdf"
-    public let displayName = "PDF 转换模块"
 
     public init() {}
 
@@ -698,7 +700,7 @@ public final class PDFConverter: FileConverter {
         switch request.action.operationID {
         case "toImages":
             let src = request.inputURLs[0]
-            _ = try PDFUtilities.openUnlockedPDF(at: src)
+            let doc = try PDFUtilities.openUnlockedPDF(at: src)
             let createdSubfolder = request.settings.createSubfolderForMultiOutput
             let outDir = try OutputPathResolver.multiFileOutputDirectory(
                 for: src,
@@ -711,10 +713,14 @@ public final class PDFConverter: FileConverter {
                     outputDirectory: outDir,
                     format: request.action.targetFormat,
                     quality: quality,
+                    openedDocument: doc,
                     cancellationToken: request.cancellationToken,
                     rollbackPartialOutputsOnFailure: !createdSubfolder,
                     progress: progress
                 )
+                if createdSubfolder {
+                    OutputPathResolver.confirmOutputDirectory(outDir)
+                }
                 return ConversionResult(
                     outputURLs: outputs,
                     primaryRevealURL: outDir,
@@ -808,11 +814,12 @@ public final class PDFConverter: FileConverter {
                 chunks.append("# \(src.deletingPathExtension().lastPathComponent)\n")
             }
 
-            for idx in 0..<doc.pageCount {
+            let totalPages = PDFUtilities.withPDFKitLock { doc.pageCount }
+            for idx in 0..<totalPages {
                 try request.cancellationToken.throwIfCancelled()
                 autoreleasepool {
-                    progress(Double(idx) / Double(doc.pageCount), "抽取第 \(idx + 1)/\(doc.pageCount) 页文字...")
-                    guard let page = doc.page(at: idx) else { return }
+                    progress(Double(idx) / Double(totalPages), "抽取第 \(idx + 1)/\(totalPages) 页文字...")
+                    guard let page = PDFUtilities.withPDFKitLock({ doc.page(at: idx) }) else { return }
                     let (text, usedOCR) = PDFUtilities.extractText(
                         from: page,
                         enableOCR: request.settings.enableOCRForScannedPDF
@@ -820,7 +827,7 @@ public final class PDFConverter: FileConverter {
                     if usedOCR { ocrCount += 1 }
                     if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         extractedPages += 1
-                        if isMD && doc.pageCount > 1 {
+                        if isMD && totalPages > 1 {
                             chunks.append("## 第 \(idx + 1) 页\n\n\(text)")
                         } else {
                             chunks.append(text)
@@ -981,7 +988,7 @@ public final class PDFConverter: FileConverter {
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true, attributes: nil)
         defer { try? fm.removeItem(at: tempDir) }
 
-        let expectedPageCount = doc.pageCount
+        let expectedPageCount = PDFUtilities.withPDFKitLock { doc.pageCount }
         func validatedBytes(at url: URL) -> Int64 {
             let sz = fileSizeBytes(url: url)
             guard sz > 100 else { return Int64.max }
@@ -1011,7 +1018,7 @@ public final class PDFConverter: FileConverter {
 
         // 通道 2：自适应 DCTDecode JPEG 字节流直通重采样（自动检测灰度页、绝不重新解压为 Flate 膨胀）
         progress(0.35, "通道 2：深度重采样压缩...")
-        let avgBytesPerPage = origBytes / Int64(max(1, doc.pageCount))
+        let avgBytesPerPage = origBytes / Int64(max(1, expectedPageCount))
         let targetDPI: CGFloat
         let jpegQ: CGFloat
         if quality == .compact {
@@ -1058,7 +1065,7 @@ public final class PDFConverter: FileConverter {
 
         if origBytes > 0 && bestBytes >= origBytes {
             throw ConversionError.conversionFailed(
-                "该 PDF 已经高度紧凑（\(formatBytes(origBytes))），无需继续压缩（重编码反而变大）"
+                "该 PDF 已经高度紧凑（\(FileClassifier.formatByteCount(origBytes))），无需继续压缩（重编码反而变大）"
             )
         }
 
@@ -1121,7 +1128,7 @@ public final class PDFConverter: FileConverter {
             throw ConversionError.conversionFailed("无法创建压缩输出 PDF")
         }
 
-        let totalPages = doc.pageCount
+        let totalPages = PDFUtilities.withPDFKitLock { doc.pageCount }
         var writtenPages = 0
         for idx in 0..<totalPages {
             try cancellationToken.throwIfCancelled()
@@ -1174,15 +1181,8 @@ public final class PDFConverter: FileConverter {
         return num.int64Value
     }
 
-    private func formatBytes(_ bytes: Int64) -> String {
-        let f = ByteCountFormatter()
-        f.allowedUnits = [.useKB, .useMB, .useGB]
-        f.countStyle = .file
-        return f.string(fromByteCount: bytes)
-    }
-
     private func formatCompressionSummary(origBytes: Int64, newBytes: Int64, filename: String) -> String {
         let pct = origBytes > 0 ? Int(((Double(origBytes - newBytes) / Double(origBytes)) * 100.0).rounded()) : 0
-        return "\(formatBytes(origBytes)) → \(formatBytes(newBytes)) (-\(pct)%) · \(filename)"
+        return "\(FileClassifier.formatByteCount(origBytes)) → \(FileClassifier.formatByteCount(newBytes)) (-\(pct)%) · \(filename)"
     }
 }

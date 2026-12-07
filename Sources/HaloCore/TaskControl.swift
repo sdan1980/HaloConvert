@@ -242,7 +242,7 @@ public final class ActiveProcessRegistry {
 /// 临时目录清扫工具：清理 App 运行过程中在系统临时目录及 Office 沙盒共享目录中残留的临时文件/目录
 public enum TempWorkspaceCleaner {
     public static let tempPrefixes = [
-        "HaloDocx_", "HaloUnzip_", "HaloLO_", "HaloWord_", "HaloMD_", "HaloPDFComp_", "HaloWebP_", "HaloWM_", "HaloFFmpeg_", "HaloFFMeta_"
+        "HaloDocx_", "HaloUnzip_", "HaloLO_", "HaloWord_", "HaloWordTemp", "HaloMD_", "HaloPDFComp_", "HaloWebP_", "HaloWM_", "HaloFFmpeg_", "HaloFFMeta_"
     ]
 
     public static func cleanupStaleTempItems() {
@@ -426,22 +426,60 @@ public enum SafeProcessRunner {
         }
     }
 
-    public static func killProcessGroup(_ pid: pid_t) {
-        guard pid > 0 else { return }
-        kill(-pid, SIGTERM)
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.35) {
-            kill(-pid, SIGKILL)
+    private final class SpawnedProcess {
+        let pid: pid_t
+        let pipeDrain: PipeDrainSession
+        let waitSem = DispatchSemaphore(value: 0)
+        let waitLock = NSLock()
+        var rawStatus: Int32 = 0
+        var waitExited = false
+        var cancelHandlerID: UUID?
+        weak var cancellationToken: CancellationToken?
+
+        init(pid: pid_t, pipeDrain: PipeDrainSession, cancellationToken: CancellationToken?) {
+            self.pid = pid
+            self.pipeDrain = pipeDrain
+            self.cancellationToken = cancellationToken
+        }
+
+        var isExited: Bool {
+            waitLock.lock()
+            defer { waitLock.unlock() }
+            return waitExited
+        }
+
+        func terminateProcessGroup() {
+            if !isExited {
+                kill(-pid, SIGTERM)
+                if waitSem.wait(timeout: .now() + 0.25) == .timedOut, !isExited {
+                    kill(-pid, SIGKILL)
+                    _ = waitSem.wait(timeout: .now() + 1.5)
+                }
+            }
+            ActiveProcessRegistry.shared.unregister(pgid: pid)
+        }
+
+        func cleanupCancelHandler() {
+            if let id = cancelHandlerID {
+                cancellationToken?.removeHandler(id)
+                cancelHandlerID = nil
+            }
+        }
+
+        var decodedExitCode: Int32 {
+            waitLock.lock()
+            let st = rawStatus
+            waitLock.unlock()
+            return (st & 0x7f) == 0 ? ((st >> 8) & 0xff) : -1
         }
     }
 
-    @discardableResult
-    public static func run(
+    private static func spawnProcess(
         executablePath: String,
         arguments: [String],
-        currentDirectoryURL: URL? = nil,
-        timeoutSeconds: TimeInterval = 20.0,
-        cancellationToken: CancellationToken? = nil
-    ) throws -> (exitCode: Int32, stdout: Data, stderr: Data) {
+        currentDirectoryURL: URL?,
+        cancellationToken: CancellationToken?
+    ) throws -> SpawnedProcess {
         try cancellationToken?.throwIfCancelled()
 
         guard FileManager.default.isExecutableFile(atPath: executablePath) else {
@@ -481,7 +519,6 @@ public enum SafeProcessRunner {
         posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT))
         posix_spawnattr_setpgroup(&attr, 0)
 
-        // 若需要指定工作目录，使用 /bin/sh 或直接 chdir 子进程包装避免改变父进程 cwd
         let spawnExec: String
         let spawnArgs: [String]
         if let cwd = currentDirectoryURL {
@@ -514,12 +551,11 @@ public enum SafeProcessRunner {
         }
 
         ActiveProcessRegistry.shared.register(pgid: pid)
-        let pipeDrain = PipeDrainSession(outFD: outFDs[0], errFD: errFDs[0])
-
-        let waitSem = DispatchSemaphore(value: 0)
-        var rawStatus: Int32 = 0
-        var waitExited = false
-        let waitLock = NSLock()
+        let proc = SpawnedProcess(
+            pid: pid,
+            pipeDrain: PipeDrainSession(outFD: outFDs[0], errFD: errFDs[0]),
+            cancellationToken: cancellationToken
+        )
 
         DispatchQueue.global(qos: .utility).async {
             var st: Int32 = 0
@@ -528,71 +564,61 @@ public enum SafeProcessRunner {
                 if r == -1 && errno == EINTR { continue }
                 break
             }
-            waitLock.lock()
-            rawStatus = st
-            waitExited = true
-            waitLock.unlock()
+            proc.waitLock.lock()
+            proc.rawStatus = st
+            proc.waitExited = true
+            proc.waitLock.unlock()
             ActiveProcessRegistry.shared.unregister(pgid: pid)
-            waitSem.signal()
+            proc.waitSem.signal()
         }
 
-        let cancelHandlerID = cancellationToken?.onCancel {
-            waitLock.lock()
-            let done = waitExited
-            waitLock.unlock()
-            if !done {
+        proc.cancelHandlerID = cancellationToken?.onCancel {
+            if !proc.isExited {
                 kill(-pid, SIGTERM)
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25) {
-                    waitLock.lock()
-                    let done2 = waitExited
-                    waitLock.unlock()
-                    if !done2 {
+                    if !proc.isExited {
                         kill(-pid, SIGKILL)
                     }
                 }
             }
         }
-        defer {
-            if let id = cancelHandlerID {
-                cancellationToken?.removeHandler(id)
-            }
-        }
+        return proc
+    }
 
-        let result = waitSem.wait(timeout: .now() + timeoutSeconds)
+    @discardableResult
+    public static func run(
+        executablePath: String,
+        arguments: [String],
+        currentDirectoryURL: URL? = nil,
+        timeoutSeconds: TimeInterval = 20.0,
+        cancellationToken: CancellationToken? = nil
+    ) throws -> (exitCode: Int32, stdout: Data, stderr: Data) {
+        let proc = try spawnProcess(
+            executablePath: executablePath,
+            arguments: arguments,
+            currentDirectoryURL: currentDirectoryURL,
+            cancellationToken: cancellationToken
+        )
+        defer { proc.cleanupCancelHandler() }
+
+        let result = proc.waitSem.wait(timeout: .now() + timeoutSeconds)
         if result == .timedOut {
-            waitLock.lock()
-            let alreadyDone = waitExited
-            waitLock.unlock()
-            if !alreadyDone {
-                kill(-pid, SIGTERM)
-                if waitSem.wait(timeout: .now() + 0.25) == .timedOut {
-                    waitLock.lock()
-                    let done2 = waitExited
-                    waitLock.unlock()
-                    if !done2 {
-                        kill(-pid, SIGKILL)
-                        _ = waitSem.wait(timeout: .now() + 1.5)
-                    }
-                }
+            proc.terminateProcessGroup()
+            proc.pipeDrain.abort()
+            if cancellationToken?.isCancelled == true {
+                throw ConversionError.cancelled
             }
-            ActiveProcessRegistry.shared.unregister(pgid: pid)
-            pipeDrain.abort()
             throw ConversionError.conversionFailed("子进程执行超时（超过 \(Int(timeoutSeconds)) 秒），已自动安全强杀进程组")
         }
 
-        let (outData, errData) = pipeDrain.finish(graceSeconds: 2.0)
-
+        // 与 runWithWatchdog 对齐：被取消时立即 abort 管道抽干，避免被残留孙进程阻塞 2 秒
         if cancellationToken?.isCancelled == true {
+            proc.pipeDrain.abort()
             throw ConversionError.cancelled
         }
 
-        let exitCode: Int32
-        if (rawStatus & 0x7f) == 0 {
-            exitCode = (rawStatus >> 8) & 0xff
-        } else {
-            exitCode = -1
-        }
-        return (exitCode, outData, errData)
+        let (outData, errData) = proc.pipeDrain.finish(graceSeconds: 2.0)
+        return (proc.decodedExitCode, outData, errData)
     }
 
     /// 带「CPU 活跃度 + 输出文件增长」双信号静默无进展看门狗（Stall Watchdog）的子进程执行器：
@@ -612,114 +638,13 @@ public enum SafeProcessRunner {
         cancellationToken: CancellationToken? = nil,
         onHeartbeat: ((Int, Bool, Int) -> Void)? = nil
     ) throws -> (exitCode: Int32, stdout: Data, stderr: Data) {
-        try cancellationToken?.throwIfCancelled()
-
-        guard FileManager.default.isExecutableFile(atPath: executablePath) else {
-            throw ConversionError.engineUnavailable("未找到可执行程序：\(executablePath)")
-        }
-
-        var outFDs: [Int32] = [-1, -1]
-        var errFDs: [Int32] = [-1, -1]
-        guard pipe(&outFDs) == 0 else {
-            throw ConversionError.conversionFailed("无法创建子进程 stdout 管道")
-        }
-        setCloexec(outFDs[0]); setCloexec(outFDs[1])
-        guard pipe(&errFDs) == 0 else {
-            close(outFDs[0]); close(outFDs[1])
-            throw ConversionError.conversionFailed("无法创建子进程 stderr 管道")
-        }
-        setCloexec(errFDs[0]); setCloexec(errFDs[1])
-
-        var fileActions: posix_spawn_file_actions_t? = nil
-        posix_spawn_file_actions_init(&fileActions)
-        defer { posix_spawn_file_actions_destroy(&fileActions) }
-
-        posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
-        posix_spawn_file_actions_adddup2(&fileActions, outFDs[1], STDOUT_FILENO)
-        posix_spawn_file_actions_adddup2(&fileActions, errFDs[1], STDERR_FILENO)
-        posix_spawn_file_actions_addclose(&fileActions, outFDs[0])
-        posix_spawn_file_actions_addclose(&fileActions, outFDs[1])
-        posix_spawn_file_actions_addclose(&fileActions, errFDs[0])
-        posix_spawn_file_actions_addclose(&fileActions, errFDs[1])
-
-        var attr: posix_spawnattr_t? = nil
-        posix_spawnattr_init(&attr)
-        defer { posix_spawnattr_destroy(&attr) }
-        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT))
-        posix_spawnattr_setpgroup(&attr, 0)
-
-        let spawnExec: String
-        let spawnArgs: [String]
-        if let cwd = currentDirectoryURL {
-            spawnExec = "/bin/sh"
-            spawnArgs = ["-c", "cd \"$1\" && shift && exec \"$@\"", "sh", cwd.path, executablePath] + arguments
-        } else {
-            spawnExec = executablePath
-            spawnArgs = arguments
-        }
-
-        let allArgs = [spawnExec] + spawnArgs
-        var cArgs: [UnsafeMutablePointer<CChar>?] = allArgs.map { strdup($0) }
-        cArgs.append(nil)
-        defer {
-            for ptr in cArgs { if let p = ptr { free(p) } }
-        }
-
-        var pid: pid_t = 0
-        let spawnStatus = posix_spawn(&pid, spawnExec, &fileActions, &attr, &cArgs, environ)
-        close(outFDs[1])
-        close(errFDs[1])
-
-        guard spawnStatus == 0, pid > 0 else {
-            close(outFDs[0])
-            close(errFDs[0])
-            throw ConversionError.conversionFailed("启动子进程失败（errno=\(spawnStatus)）")
-        }
-
-        ActiveProcessRegistry.shared.register(pgid: pid)
-        let pipeDrain = PipeDrainSession(outFD: outFDs[0], errFD: errFDs[0])
-
-        let waitSem = DispatchSemaphore(value: 0)
-        var rawStatus: Int32 = 0
-        var waitExited = false
-        let waitLock = NSLock()
-
-        DispatchQueue.global(qos: .utility).async {
-            var st: Int32 = 0
-            while true {
-                let r = waitpid(pid, &st, 0)
-                if r == -1 && errno == EINTR { continue }
-                break
-            }
-            waitLock.lock()
-            rawStatus = st
-            waitExited = true
-            waitLock.unlock()
-            ActiveProcessRegistry.shared.unregister(pgid: pid)
-            waitSem.signal()
-        }
-
-        let cancelHandlerID = cancellationToken?.onCancel {
-            waitLock.lock()
-            let done = waitExited
-            waitLock.unlock()
-            if !done {
-                kill(-pid, SIGTERM)
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25) {
-                    waitLock.lock()
-                    let done2 = waitExited
-                    waitLock.unlock()
-                    if !done2 {
-                        kill(-pid, SIGKILL)
-                    }
-                }
-            }
-        }
-        defer {
-            if let id = cancelHandlerID {
-                cancellationToken?.removeHandler(id)
-            }
-        }
+        let proc = try spawnProcess(
+            executablePath: executablePath,
+            arguments: arguments,
+            currentDirectoryURL: currentDirectoryURL,
+            cancellationToken: cancellationToken
+        )
+        defer { proc.cleanupCancelHandler() }
 
         // 双信号 Stall Watchdog 采样循环（使用系统单调运行时间，免疫 NTP 校时与休眠时间跳变）
         let startUptime = ProcessInfo.processInfo.systemUptime
@@ -730,20 +655,20 @@ public enum SafeProcessRunner {
             activeCPUThresholdMs: activeCPUThresholdMs
         )
         var prevCPU = ProcessActivityMonitor.combinedCPUTimeNanos(
-            pgid: pid,
+            pgid: proc.pid,
             extraPIDs: extraWatchPIDs?() ?? []
         )
         var prevBytes: Int64 = watchDirectory.map { ProcessActivityMonitor.directoryTotalBytes(at: $0) } ?? 0
         var terminationReason: String? = nil
 
-        while waitSem.wait(timeout: .now() + stepInterval) == .timedOut {
+        while proc.waitSem.wait(timeout: .now() + stepInterval) == .timedOut {
             if cancellationToken?.isCancelled == true {
-                _ = waitSem.wait(timeout: .now() + 1.0)
+                _ = proc.waitSem.wait(timeout: .now() + 1.0)
                 break
             }
             let elapsed = max(0, ProcessInfo.processInfo.systemUptime - startUptime)
             let curCPU = ProcessActivityMonitor.combinedCPUTimeNanos(
-                pgid: pid,
+                pgid: proc.pid,
                 extraPIDs: extraWatchPIDs?() ?? []
             )
             let cpuDeltaMs = curCPU >= prevCPU ? Double(curCPU - prevCPU) / 1_000_000.0 : 0.0
@@ -771,41 +696,19 @@ public enum SafeProcessRunner {
                 terminationReason = "转换总耗时已超过最大安全上限（\(Int(hardTimeoutSeconds / 60)) 分钟），已自动安全中止"
             }
 
-            if terminationReason != nil {
-                waitLock.lock()
-                let alreadyDone = waitExited
-                waitLock.unlock()
-                if !alreadyDone {
-                    kill(-pid, SIGTERM)
-                    if waitSem.wait(timeout: .now() + 0.25) == .timedOut {
-                        waitLock.lock()
-                        let done2 = waitExited
-                        waitLock.unlock()
-                        if !done2 {
-                            kill(-pid, SIGKILL)
-                            _ = waitSem.wait(timeout: .now() + 1.5)
-                        }
-                    }
-                }
-                ActiveProcessRegistry.shared.unregister(pgid: pid)
-                pipeDrain.abort()
-                throw ConversionError.conversionFailed(terminationReason!)
+            if let reason = terminationReason {
+                proc.terminateProcessGroup()
+                proc.pipeDrain.abort()
+                throw ConversionError.conversionFailed(reason)
             }
         }
 
         if cancellationToken?.isCancelled == true {
-            pipeDrain.abort()
+            proc.pipeDrain.abort()
             throw ConversionError.cancelled
         }
 
-        let (outData, errData) = pipeDrain.finish(graceSeconds: 2.0)
-
-        let exitCode: Int32
-        if (rawStatus & 0x7f) == 0 {
-            exitCode = (rawStatus >> 8) & 0xff
-        } else {
-            exitCode = -1
-        }
-        return (exitCode, outData, errData)
+        let (outData, errData) = proc.pipeDrain.finish(graceSeconds: 2.0)
+        return (proc.decodedExitCode, outData, errData)
     }
 }

@@ -23,20 +23,17 @@ public struct DetectedOfficeEngines: Equatable {
     public let libreOfficePath: String?
     public let homebrewPath: String?
     public let hasMicrosoftWord: Bool
-    public let hasPages: Bool
     public let ffmpegPath: String?
 
     public init(
         libreOfficePath: String?,
         homebrewPath: String?,
         hasMicrosoftWord: Bool,
-        hasPages: Bool,
         ffmpegPath: String? = nil
     ) {
         self.libreOfficePath = libreOfficePath
         self.homebrewPath = homebrewPath
         self.hasMicrosoftWord = hasMicrosoftWord
-        self.hasPages = hasPages
         self.ffmpegPath = ffmpegPath
     }
 
@@ -72,15 +69,6 @@ public struct DetectedOfficeEngines: Equatable {
         case .nativeOnly:
             return [.nativeSwift]
         }
-    }
-
-    /// 兼容旧无参调用（默认按智能无头模式）
-    public var preferredWordToPDFOrder: [OfficeEngineKind] {
-        preferredWordToPDFOrder(for: .autoBest)
-    }
-
-    public var preferredPDFToWordOrder: [OfficeEngineKind] {
-        preferredPDFToWordOrder(for: .autoBest)
     }
 }
 
@@ -120,13 +108,11 @@ public enum OfficeEngineDetector {
         let brewPath = brewCandidates.first { fm.isExecutableFile(atPath: $0) }
         let ffmpegPath = ffmpegCandidates.first { fm.isExecutableFile(atPath: $0) }
         let hasWord = fm.fileExists(atPath: "/Applications/Microsoft Word.app")
-        let hasPages = fm.fileExists(atPath: "/Applications/Pages.app")
 
         return DetectedOfficeEngines(
             libreOfficePath: librePath,
             homebrewPath: brewPath,
             hasMicrosoftWord: hasWord,
-            hasPages: hasPages,
             ffmpegPath: ffmpegPath
         )
     }

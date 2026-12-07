@@ -114,8 +114,8 @@ struct PreferencesView: View {
                     iconColor: Color.blue,
                     title: L10n.t("光环触发快捷键", "Radial Trigger Modifier"),
                     subtitle: L10n.t(
-                        "按住快捷键拖拽超过 5pt 自动放行，保留 Finder 原生拖拽复制；也支持直接拖文件到菜单栏图标",
-                        "Dragging >5pt replays native Finder drag-copy; you can also drop files onto the menu bar icon"
+                        "按住快捷键拖拽超过 12pt 自动放行，保留 Finder 原生拖拽复制；也支持直接拖文件到菜单栏图标",
+                        "Dragging >12pt replays native Finder drag-copy; you can also drop files onto the menu bar icon"
                     )
                 ) {
                     Picker("", selection: $settings.triggerModifier) {

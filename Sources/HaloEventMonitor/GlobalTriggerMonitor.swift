@@ -48,8 +48,8 @@ public struct ClickDragStateMachine {
 
 /// 全局快捷键 + 左键单击拦截器：
 /// - 运行在独立后台专用 Thread 的 CFRunLoop 上，彻底与主线程解耦，绝不会卡死系统鼠标
-/// - 单次 50ms 超时 AX 查询，绝不阻塞 WindowServer
-/// - 拖拽超 5pt 时自动补发带内部魔数的原始 leftMouseDown，真正无损兼容 Finder 原生 Option + 拖拽复制
+/// - 单次 20ms 超时 AX 查询 + 35ms 硬预算，绝不阻塞 WindowServer
+/// - 拖拽超 12pt 时自动补发带内部魔数的原始 leftMouseDown，真正无损兼容 Finder 原生 Option + 拖拽复制
 /// - 严格的会话生命周期同步（stop 等待后台线程退出并 CFMachPortInvalidate），彻底消除 Data Race 与 Use-After-Free
 public final class GlobalTriggerMonitor {
     /// 合成补发事件魔数，用于识别自身补发的 leftMouseDown 防止重入死循环
@@ -58,7 +58,6 @@ public final class GlobalTriggerMonitor {
     private let lifecycleLock = NSLock()
     private let stateLock = NSLock()
     private var _triggerModifier: TriggerModifier = .option
-    private var _isEnabled: Bool = true
     private var _isRunning: Bool = false
     private var isStopping: Bool = false
     private var cancelledSessions: Set<UUID> = []
@@ -82,11 +81,6 @@ public final class GlobalTriggerMonitor {
     public var triggerModifier: TriggerModifier {
         get { stateLock.lock(); defer { stateLock.unlock() }; return _triggerModifier }
         set { stateLock.lock(); _triggerModifier = newValue; stateLock.unlock() }
-    }
-
-    public var isEnabled: Bool {
-        get { stateLock.lock(); defer { stateLock.unlock() }; return _isEnabled }
-        set { stateLock.lock(); _isEnabled = newValue; stateLock.unlock() }
     }
 
     /// 检查本地运行标志且真实校验系统 CGEventTap 端口当前仍处于启用状态（供系统休眠唤醒后自检）
@@ -281,13 +275,6 @@ public final class GlobalTriggerMonitor {
             return Unmanaged.passUnretained(event)
         }
 
-        guard isEnabled else {
-            dragState.reset()
-            pendingDownEvent = nil
-            pendingClickedURL = nil
-            return Unmanaged.passUnretained(event)
-        }
-
         let location = event.location
 
         switch type {
@@ -316,7 +303,7 @@ public final class GlobalTriggerMonitor {
             if let decision = dragState.handleDragged(to: location) {
                 switch decision {
                 case .keepTracking:
-                    return nil // 仍在 5pt 点击抖动容差内，暂不误触发拖动
+                    return nil // 仍在 12pt 点击抖动容差内，暂不误触发拖动
                 case .replayDrag:
                     // 确认为用户真实拖拽（如 Option + 拖拽复制）：立即补发原始按下事件再放行本次拖拽
                     if let savedDown = pendingDownEvent {
@@ -347,7 +334,7 @@ public final class GlobalTriggerMonitor {
                 resolveQueue.async { [weak self] in
                     guard let self = self else { return }
                     self.stateLock.lock()
-                    let stillFreshBefore = (self.triggerGeneration == myGen) && self._isEnabled && !self.isStopping
+                    let stillFreshBefore = (self.triggerGeneration == myGen) && !self.isStopping
                     self.stateLock.unlock()
                     guard stillFreshBefore else { return }
 
@@ -359,7 +346,7 @@ public final class GlobalTriggerMonitor {
                     DispatchQueue.main.async { [weak self] in
                         guard let self = self else { return }
                         self.stateLock.lock()
-                        let stillFreshAfter = (self.triggerGeneration == myGen) && self._isEnabled && !self.isStopping
+                        let stillFreshAfter = (self.triggerGeneration == myGen) && !self.isStopping
                         self.stateLock.unlock()
                         guard stillFreshAfter else { return }
                         let appKitPoint = self.cgPointToAppKitScreenPoint(clickPoint)

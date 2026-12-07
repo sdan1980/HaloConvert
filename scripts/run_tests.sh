@@ -12,7 +12,18 @@ fi
 
 echo "==> 检测到纯 Command Line Tools 环境，使用全模块端到端 + P0/P1 边界异常测试驱动..."
 BUILD_MOD_DIR="$ROOT_DIR/.build/native-modules"
-if [[ ! -f "$BUILD_MOD_DIR/HaloCore.o" || ! -f "$BUILD_MOD_DIR/HaloConverters.o" || ! -f "$BUILD_MOD_DIR/HaloEventMonitor.o" || ! -f "$BUILD_MOD_DIR/HaloRadialUI.o" ]]; then
+NEEDS_BUILD=0
+for mod in HaloCore HaloConverters HaloEventMonitor HaloRadialUI; do
+  if [[ ! -f "$BUILD_MOD_DIR/$mod.o" ]]; then
+    NEEDS_BUILD=1
+  fi
+done
+if [[ $NEEDS_BUILD -eq 0 ]]; then
+  if [[ -n "$(find "$ROOT_DIR/Sources" -name '*.swift' -newer "$BUILD_MOD_DIR/HaloCore.o" -print -quit 2>/dev/null)" ]]; then
+    NEEDS_BUILD=1
+  fi
+fi
+if [[ $NEEDS_BUILD -eq 1 ]]; then
   "$ROOT_DIR/scripts/build_app.sh"
 fi
 
@@ -145,7 +156,6 @@ print("✓ [P0-2] 内核 flock 单实例互斥锁、O_CLOEXEC 防子进程继承
 do {
     final class SlowMockConverter: FileConverter {
         let converterID = "slowMock"
-        let displayName = "SlowMock"
         let lock = NSLock()
         var currentActive = 0
         var maxObservedConcurrent = 0
@@ -945,7 +955,7 @@ do {
 
 // 校验 3 档 Office 引擎路由策略与老配置向前兼容解码
 do {
-    let mockDetected = DetectedOfficeEngines(libreOfficePath: "/usr/local/bin/soffice", homebrewPath: "/usr/local/bin/brew", hasMicrosoftWord: true, hasPages: true)
+    let mockDetected = DetectedOfficeEngines(libreOfficePath: "/usr/local/bin/soffice", homebrewPath: "/usr/local/bin/brew", hasMicrosoftWord: true)
     assertCond(mockDetected.preferredWordToPDFOrder(for: .autoBest) == [.libreOffice, .nativeSwift], "智能无头模式应优先 LibreOffice → 原生")
     assertCond(mockDetected.preferredWordToPDFOrder(for: .microsoftWord) == [.microsoftWord], "手动选择 Word 模式应走 Microsoft Word")
     assertCond(mockDetected.preferredWordToPDFOrder(for: .nativeOnly) == [.nativeSwift], "纯原生模式应仅走内置引擎")
@@ -1339,6 +1349,163 @@ do {
     }
 
     print("✓ [P2 专项] 非普通文件拦截 / 路径防穿越与防误删 / AppTranslocation 拦截 / 取消反注册 / Markdown XSS / 空白 PDF / 彩色 PDF 导出保真校验通过")
+}
+
+// ==================== 阶段 1 Must-Fix 专项回归测试（嵌套 q...Q 防清页 / JPEG 去水印 / HUD 状态机 / Zip Bomb） ====================
+do {
+    // 1. 嵌套外层 q...Q 包裹前置低透明水印 + 正文，绝不能把整页正文清空；同时验证内联 /ExtGState << /GS0 << /ca 0.2 >> >> 精准识别 /GS0
+    func makeMinimalRawPDF(contentStream: String, extGState: String) -> Data {
+        let obj1 = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+        let obj2 = "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+        let obj3 = "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 4 0 R >> /ExtGState \(extGState) >> /Contents 5 0 R >>\nendobj\n"
+        let obj4 = "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n"
+        let streamBytes = Data(contentStream.utf8)
+        let obj5 = "5 0 obj\n<< /Length \(streamBytes.count) >>\nstream\n\(contentStream)\nendstream\nendobj\n"
+        var out = "%PDF-1.4\n"
+        let objs = [obj1, obj2, obj3, obj4, obj5]
+        var offsets: [Int] = []
+        for o in objs {
+            offsets.append(out.utf8.count)
+            out += o
+        }
+        let xrefPos = out.utf8.count
+        out += "xref\n0 \(objs.count + 1)\n0000000000 65535 f \n"
+        for off in offsets {
+            out += String(format: "%010d 00000 n \n", off)
+        }
+        out += "trailer\n<< /Size \(objs.count + 1) /Root 1 0 R >>\nstartxref\n\(xrefPos)\n%%EOF\n"
+        return Data(out.utf8)
+    }
+
+    let nestedStream = "q q /GS0 gs 0.866 0.5 -0.5 0.866 50 150 cm BT /F1 18 Tf 0 0 Td (SECRET_WM) Tj ET Q BT /F1 12 Tf 50 220 Td (KEEP_BODY_TEXT) Tj ET Q"
+    let nestedPDF = tempDir.appendingPathComponent("mustfix_nested_q.pdf")
+    try makeMinimalRawPDF(contentStream: nestedStream, extGState: "<< /GS0 << /Type /ExtGState /ca 0.2 >> >>").write(to: nestedPDF)
+    let nestedCleaned = tempDir.appendingPathComponent("mustfix_nested_q_cleaned.pdf")
+    let nestedRes = PDFWatermarkCleaner.prepareCleanPDF(sourceURL: nestedPDF, destinationURL: nestedCleaned, enableRasterImageCleaning: false)
+    let nestedText = PDFDocument(url: nestedCleaned)?.page(at: 0)?.string ?? ""
+    assertCond(nestedRes.didClean && !nestedText.contains("SECRET_WM") && nestedText.contains("KEEP_BODY_TEXT"), "外层 q...Q 包裹前置水印时，必须仅删水印而完整保留正文（实际文本：[\(nestedText)]）")
+
+    // 2. 畸形超大 /Width /Height 图像 PDF 绝不触发整数溢出崩溃
+    let overflowPDF = tempDir.appendingPathComponent("mustfix_overflow_img.pdf")
+    let ovObj = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im0 4 0 R >> >> >>\nendobj\n4 0 obj\n<< /Type /XObject /Subtype /Image /Width 4000000000 /Height 4000000000 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>\nstream\nABC\nendstream\nendobj\nxref\n0 5\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n0000000222 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n388\n%%EOF\n"
+    try Data(ovObj.utf8).write(to: overflowPDF)
+    let overflowOut = tempDir.appendingPathComponent("mustfix_overflow_out.pdf")
+    _ = PDFWatermarkCleaner.prepareCleanPDF(sourceURL: overflowPDF, destinationURL: overflowOut)
+    assertCond(fm.fileExists(atPath: overflowOut.path), "畸形超大宽高图像字典必须安全跳过而不崩溃")
+
+    // 3. JPEG (DCTDecode) 图像水印清洗在 -O 优化下安全执行且不崩不花
+    let jw = 240, jh = 180
+    let jCtx = CGContext(data: nil, width: jw, height: jh, bitsPerComponent: 8, bytesPerRow: jw * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+    jCtx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+    jCtx.fill(CGRect(x: 0, y: 0, width: jw, height: jh))
+    jCtx.setFillColor(CGColor(red: 0.15, green: 0.15, blue: 0.15, alpha: 1))
+    jCtx.fill(CGRect(x: 30, y: 80, width: 20, height: 18))
+    jCtx.setFillColor(CGColor(red: 0.93, green: 0.93, blue: 0.93, alpha: 1))
+    for (ox, oy) in [(25, 15), (145, 15), (25, 130), (145, 130)] {
+        jCtx.fill(CGRect(x: ox, y: oy, width: 22, height: 6))
+    }
+    let jpegData = NSMutableData()
+    let jDest = CGImageDestinationCreateWithData(jpegData, "public.jpeg" as CFString, 1, nil)!
+    CGImageDestinationAddImage(jDest, jCtx.makeImage()!, [kCGImageDestinationLossyCompressionQuality: 0.95] as CFDictionary)
+    assertCond(CGImageDestinationFinalize(jDest), "生成测试 JPEG 应成功")
+    let jpegStreamCG = CGImage(jpegDataProviderSource: CGDataProvider(data: jpegData as CFData)!, decode: nil, shouldInterpolate: true, intent: .defaultIntent)!
+    let dctPDF = tempDir.appendingPathComponent("mustfix_dct_wm.pdf")
+    var dctBox = CGRect(x: 0, y: 0, width: jw, height: jh)
+    let dctCtx = CGContext(dctPDF as CFURL, mediaBox: &dctBox, nil)!
+    dctCtx.beginPDFPage(nil)
+    dctCtx.draw(jpegStreamCG, in: dctBox)
+    dctCtx.endPDFPage()
+    dctCtx.closePDF()
+    let dctOut = tempDir.appendingPathComponent("mustfix_dct_wm_out.pdf")
+    let dctRes = PDFWatermarkCleaner.prepareCleanPDF(sourceURL: dctPDF, destinationURL: dctOut)
+    assertCond(dctRes.didClean && dctRes.removedRasterImages == 1 && (PDFDocument(url: dctOut)?.pageCount ?? 0) == 1, "DCTDecode JPEG 水印清洗必须在 -O 下安全完成并输出合法 PDF")
+
+    // 4. ProgressHUD 状态机：防幽灵任务复活 + 并发任务不得冲掉失败横幅
+    let hud = ProgressHUDController()
+    let idA = UUID(), idB = UUID()
+    hud.beginTask(taskID: idA, title: "任务A", queuedCount: 1)
+    hud.showCancelled(taskID: idA, title: "任务A")
+    hud.updateProgress(taskID: idA, title: "任务A", detail: "迟到的进度", progress: 0.5, queuedCount: 1)
+    assertCond(hud.trackedRunningTaskCount == 0, "已取消任务的迟到 updateProgress 绝不能重新插回 runningTasks 复活")
+    if case .cancelled = hud.currentState {} else {
+        assertCond(false, "已取消任务迟到进度绝不能把 .cancelled 覆写回 .running")
+    }
+    hud.beginTask(taskID: idA, title: "任务A", queuedCount: 2)
+    hud.beginTask(taskID: idB, title: "任务B", queuedCount: 2)
+    hud.showFailure(taskID: idA, title: "任务A 失败", reason: "模拟错误")
+    hud.updateProgress(taskID: idB, title: "任务B", detail: "50%", progress: 0.5, queuedCount: 1)
+    if case .failure(let t, _) = hud.currentState, t == "任务A 失败" {} else {
+        assertCond(false, "并发任务 B 的 updateProgress 绝不能冲掉任务 A 正在展示的失败横幅")
+    }
+    hud.dismiss()
+
+    // 5. DocxNativeEngine.parseDocx Zip Bomb（> 50 MB 声明 XML）必须直接报错拒绝，绝不回落 textutil
+    let bombDir = tempDir.appendingPathComponent("mustfix_zipbomb_src", isDirectory: true)
+    let bombWordDir = bombDir.appendingPathComponent("word", isDirectory: true)
+    try fm.createDirectory(at: bombWordDir, withIntermediateDirectories: true)
+    // 52 MB 全空格 XML，经 zip 高压缩后仅约 50 KB，瞬间生成
+    let bigSpaces = Data(repeating: 0x20, count: 52 * 1024 * 1024)
+    try bigSpaces.write(to: bombWordDir.appendingPathComponent("document.xml"))
+    let bombDocx = tempDir.appendingPathComponent("mustfix_bomb.docx")
+    let zipBombRes = try SafeProcessRunner.run(
+        executablePath: "/usr/bin/zip",
+        arguments: ["-q", "-r", bombDocx.path, "word"],
+        currentDirectoryURL: bombDir,
+        timeoutSeconds: 20
+    )
+    assertCond(zipBombRes.exitCode == 0, "构造测试 Zip Bomb 应成功")
+    var rejectedBomb = false
+    do {
+        _ = try DocxNativeEngine.parseDocx(url: bombDocx)
+    } catch {
+        rejectedBomb = true
+    }
+    assertCond(rejectedBomb, "parseDocx 对 > 50 MB 的 DOCX Zip Bomb 必须直接抛错拦截，绝不回落 textutil")
+    print("✓ [阶段1 Must-Fix] 嵌套 q...Q 防清页 / 内联 GS 正则 / 畸形宽高防溢出 / JPEG DCT 安全清洗 / HUD 状态机 / Zip Bomb 预检拦截全部通过")
+}
+
+// ==================== 阶段 2 Should-Fix 专项回归测试（成功目录解绑 / run 取消强杀 / HaloWordTemp 清扫 / 快速摘要） ====================
+do {
+    // 1. OutputPathResolver.confirmOutputDirectory：成功完成后的子目录立即移出回滚白名单，后续误调用 rollbackFailedOutput 不得删除用户成果
+    let confirmSrc = tempDir.appendingPathComponent("phase2_confirm.png")
+    try Data("ok".utf8).write(to: confirmSrc)
+    let confirmedDir = try OutputPathResolver.uniqueOutputFolder(near: confirmSrc, folderName: "phase2_confirmed_out")
+    assertCond(fm.fileExists(atPath: confirmedDir.path), "新建输出子目录应存在")
+    OutputPathResolver.confirmOutputDirectory(confirmedDir)
+    OutputPathResolver.rollbackFailedOutput(createdDirectory: confirmedDir)
+    assertCond(fm.fileExists(atPath: confirmedDir.path), "confirmOutputDirectory 后该目录不得再被 rollbackFailedOutput 删除")
+
+    // 2. SafeProcessRunner.run 取消令牌应立刻终止进程组并返回 .cancelled（验证统一 spawnProcess 与 pipeDrain.abort）
+    let runCancelTok = CancellationToken()
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.15) {
+        runCancelTok.cancel()
+    }
+    let tCancel = Date()
+    var runCancelled = false
+    do {
+        _ = try SafeProcessRunner.run(
+            executablePath: "/bin/sh",
+            arguments: ["-c", "sleep 30"],
+            timeoutSeconds: 15.0,
+            cancellationToken: runCancelTok
+        )
+    } catch ConversionError.cancelled {
+        runCancelled = true
+    } catch {}
+    let cancelElapsed = Date().timeIntervalSince(tCancel)
+    assertCond(runCancelled && cancelElapsed < 2.5, "SafeProcessRunner.run 收到取消令牌后应迅速终止并返回 .cancelled（耗时 \(String(format: "%.2f", cancelElapsed))s）")
+
+    // 3. TempWorkspaceCleaner 必须清扫残留的 HaloWordTemp_* 临时目录
+    let staleWordDir = fm.temporaryDirectory.appendingPathComponent("HaloWordTemp_test_\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: staleWordDir, withIntermediateDirectories: true)
+    TempWorkspaceCleaner.cleanupStaleTempItems()
+    assertCond(!fm.fileExists(atPath: staleWordDir.path), "TempWorkspaceCleaner 必须自动清扫残留的 HaloWordTemp_* 目录")
+
+    // 4. FileClassifier.hubSummary(for:includeSize:false) 无需 stat 文件即可生成多选快速摘要
+    let ghostURLs = (1...25).map { tempDir.appendingPathComponent("ghost_\($0).png") }
+    let quickSum = FileClassifier.hubSummary(for: ghostURLs, includeSize: false)
+    assertCond(quickSum.badge == "×25" && !quickSum.subtitle.isEmpty, "includeSize: false 应返回非空多选快速占位摘要")
+    print("✓ [阶段2 Should-Fix] 成功目录解绑 / SafeProcessRunner 取消强杀 / HaloWordTemp 清扫 / 快速摘要回归通过")
 }
 
 print("✓ [回归] 全部 6 大核心功能模块（图片/流式长图/PDF/旋转90°/96DPI防虚胖/双通道压缩/Word↔PDF/Markdown）零回归通过")

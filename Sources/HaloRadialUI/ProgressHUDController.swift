@@ -181,6 +181,9 @@ public final class ProgressHUDController {
         didSet { viewModel.onCancelTask = onCancelTask }
     }
 
+    public var currentState: ProgressHUDState { viewModel.state }
+    public var trackedRunningTaskCount: Int { runningTasks.count }
+
     public init() {
         viewModel.onReveal = { url in
             NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -211,6 +214,7 @@ public final class ProgressHUDController {
             self.runningTasks.append(entry)
             self.activeTaskID = taskID
             self.autoHideWorkItem?.cancel()
+            self.autoHideWorkItem = nil
             self.viewModel.state = .running(
                 taskID: entry.taskID,
                 title: entry.title,
@@ -224,23 +228,16 @@ public final class ProgressHUDController {
 
     public func updateProgress(taskID: UUID, title: String, detail: String, progress: Double, queuedCount: Int = 1) {
         onMain {
-            if let idx = self.runningTasks.firstIndex(where: { $0.taskID == taskID }) {
-                self.runningTasks[idx].title = title
-                self.runningTasks[idx].detail = detail
-                self.runningTasks[idx].progress = progress
-                self.runningTasks[idx].queuedCount = max(1, queuedCount)
-            } else {
-                self.runningTasks.append(RunningTaskEntry(
-                    taskID: taskID,
-                    title: title,
-                    detail: detail,
-                    progress: progress,
-                    queuedCount: max(1, queuedCount)
-                ))
-            }
+            // 仅更新仍在运行表中的任务：彻底杜绝已取消/已完成的迟到异步进度复活成幽灵任务卡死 HUD
+            guard let idx = self.runningTasks.firstIndex(where: { $0.taskID == taskID }) else { return }
+            self.runningTasks[idx].title = title
+            self.runningTasks[idx].detail = detail
+            self.runningTasks[idx].progress = progress
+            self.runningTasks[idx].queuedCount = max(1, queuedCount)
+            // 结果横幅（成功/失败/取消）展示期间不抢占画面，仅静默更新后台进度，待横幅计时结束后再恢复展示剩余任务
+            guard self.autoHideWorkItem == nil else { return }
             guard self.activeTaskID == nil || self.activeTaskID == taskID else { return }
             self.activeTaskID = taskID
-            self.autoHideWorkItem?.cancel()
             self.viewModel.state = .running(
                 taskID: taskID,
                 title: title,
@@ -252,13 +249,13 @@ public final class ProgressHUDController {
         }
     }
 
-    /// 任务静默完成（如校验值已弹出独立面板）：仅移除本任务，若仍有其他后台任务在跑则立即切回展示剩余任务进度
+    /// 任务静默完成（如校验值已弹出独立面板）：仅移除本任务，若当前无结果横幅且有其他后台任务在跑则立即切回展示剩余任务进度
     public func completeSilently(taskID: UUID) {
         onMain {
             self.runningTasks.removeAll { $0.taskID == taskID }
+            guard self.autoHideWorkItem == nil else { return }
             if let remaining = self.runningTasks.last {
                 self.activeTaskID = remaining.taskID
-                self.autoHideWorkItem?.cancel()
                 self.viewModel.state = .running(
                     taskID: remaining.taskID,
                     title: remaining.title,
@@ -324,8 +321,10 @@ public final class ProgressHUDController {
     }
 
     private func scheduleAutoDismissOrResume(after seconds: TimeInterval) {
+        self.autoHideWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
+            self.autoHideWorkItem = nil
             if let remaining = self.runningTasks.last {
                 self.activeTaskID = remaining.taskID
                 self.viewModel.state = .running(
@@ -345,6 +344,7 @@ public final class ProgressHUDController {
     }
 
     private func ensurePanelVisible() {
+        guard NSApp != nil else { return }
         if let existing = panel {
             existing.orderFrontRegardless()
             return

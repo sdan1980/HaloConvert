@@ -11,7 +11,6 @@ import HaloCore
 /// - Markdown (.md) → PDF / 长图 / Word / HTML
 public final class DocumentConverter: FileConverter {
     public let converterID = "document"
-    public let displayName = "文档与办公转换模块"
 
     public init() {}
 
@@ -221,6 +220,9 @@ public final class DocumentConverter: FileConverter {
                 ) { p, msg in
                     progress(0.45 + p * 0.55, msg)
                 }
+                if createdSubfolder {
+                    OutputPathResolver.confirmOutputDirectory(outDir)
+                }
                 return ConversionResult(
                     outputURLs: outputs,
                     primaryRevealURL: outDir,
@@ -237,7 +239,7 @@ public final class DocumentConverter: FileConverter {
         case "wordToText":
             try request.cancellationToken.throwIfCancelled()
             progress(0.3, "解析文档段落结构...")
-            let paragraphs = try DocxNativeEngine.parseDocx(url: src)
+            let paragraphs = try DocxNativeEngine.parseDocx(url: src, cancellationToken: request.cancellationToken)
             try request.cancellationToken.throwIfCancelled()
             let isMD = request.action.targetFormat.lowercased() == "md"
             let content = paragraphs.map { p -> String in
@@ -334,7 +336,8 @@ public final class DocumentConverter: FileConverter {
             let attr = DocxNativeEngine.markdownToAttributedString(md)
             try DocxNativeEngine.renderAttributedStringToPDF(attr, to: tempPDF, cancellationToken: request.cancellationToken)
 
-            guard let doc = PDFDocument(url: tempPDF), doc.pageCount > 0 else {
+            guard let doc = PDFUtilities.withPDFKitLock({ PDFDocument(url: tempPDF) }),
+                  PDFUtilities.withPDFKitLock({ doc.pageCount }) > 0 else {
                 throw ConversionError.conversionFailed("无法渲染 Markdown 页面")
             }
             let stitched = try PDFUtilities.renderPDFToLongImageStreaming(
@@ -359,8 +362,10 @@ public final class DocumentConverter: FileConverter {
                     format: ext,
                     quality: quality,
                     dpi: quality.pdfRenderDPI,
-                    skipResize: true
+                    skipResize: true,
+                    cancellationToken: request.cancellationToken
                 )
+                try request.cancellationToken.throwIfCancelled()
                 try OutputPathResolver.commitStagedFile(stagedURL, to: outURL)
             } catch {
                 OutputPathResolver.rollbackFailedOutput(stagedURL: stagedURL, finalURL: outURL)
@@ -436,10 +441,14 @@ public final class DocumentConverter: FileConverter {
         case .autoBest:
             if let soffice = detected.libreOfficePath {
                 do {
-                    try runLibreOfficeWordToPDF(
+                    try runLibreOfficeConversion(
                         sofficePath: soffice,
                         sourceURL: sourceURL,
                         destinationURL: destinationURL,
+                        targetFormat: "pdf",
+                        inputFilter: nil,
+                        stallLimitSeconds: 45.0,
+                        activeLabel: "LibreOffice 转换中",
                         cancellationToken: cancellationToken,
                         progress: progress
                     )
@@ -498,10 +507,14 @@ public final class DocumentConverter: FileConverter {
         case .autoBest:
             if let soffice = detected.libreOfficePath {
                 do {
-                    try runLibreOfficePDFToWord(
+                    try runLibreOfficeConversion(
                         sofficePath: soffice,
                         sourceURL: sourceURL,
                         destinationURL: destinationURL,
+                        targetFormat: "docx",
+                        inputFilter: "writer_pdf_import",
+                        stallLimitSeconds: 60.0,
+                        activeLabel: "LibreOffice 重排 PDF 中",
                         cancellationToken: cancellationToken,
                         progress: progress
                     )
@@ -627,6 +640,9 @@ public final class DocumentConverter: FileConverter {
                             end try
         """ : ""
 
+        // PDF→Word 重排可能需等待 Word 弹窗确认或后台异步重排，AppleScript 轮询上限与 180s 看门狗窗口对齐
+        let openPollLoops = isPDFReflow ? 720 : 80
+
         // 严格仅按唯一中转标识 matchTag 锁定本次任务打开的文档：
         // 绝不使用 active document 或 beforeNames 模糊猜测兜底，100% 杜绝误导出或误关用户自有未保存文档！
         let script = """
@@ -640,7 +656,7 @@ public final class DocumentConverter: FileConverter {
                 tell application "Microsoft Word"
                     open inFile confirm conversions false add to recent files false
                     set targetDoc to missing value
-                    repeat 80 times
+                    repeat \(openPollLoops) times
                         try
                             set allDocs to every document
                             repeat with d in allDocs
@@ -715,10 +731,15 @@ public final class DocumentConverter: FileConverter {
         return didCleanWatermarks
     }
 
-    private func runLibreOfficeWordToPDF(
+    /// 统一 LibreOffice 无头转换入口（独立 -env:UserInstallation 隔离并发与桌面实例，双信号看门狗防卡死）
+    private func runLibreOfficeConversion(
         sofficePath: String,
         sourceURL: URL,
         destinationURL: URL,
+        targetFormat: String,
+        inputFilter: String?,
+        stallLimitSeconds: TimeInterval,
+        activeLabel: String,
         cancellationToken: CancellationToken,
         progress: @escaping ProgressHandler
     ) throws {
@@ -730,69 +751,20 @@ public final class DocumentConverter: FileConverter {
         try fm.createDirectory(at: outDir, withIntermediateDirectories: true, attributes: nil)
         try fm.createDirectory(at: profileDir, withIntermediateDirectories: true, attributes: nil)
 
-        let stallLimitSeconds: TimeInterval = 45.0
-        progress(0.20, "LibreOffice 无头高保真转换中（活跃自动续期）...")
+        progress(0.20, "\(activeLabel)（活跃自动续期）...")
 
-        // 注入独立 -env:UserInstallation，彻底隔离并发 soffice 实例与用户桌面版 LibreOffice
-        let res = try SafeProcessRunner.runWithWatchdog(
-            executablePath: sofficePath,
-            arguments: [
-                "-env:UserInstallation=\(profileDir.absoluteString)",
-                "--headless", "--nologo", "--nofirststartwizard",
-                "--convert-to", "pdf",
-                "--outdir", outDir.path,
-                sourceURL.path
-            ],
-            watchDirectory: outDir,
-            sampleInterval: 2.0,
-            stallTimeoutSeconds: stallLimitSeconds,
-            hardTimeoutSeconds: 1800.0,
-            activeCPUThresholdMs: 40.0,
-            cancellationToken: cancellationToken,
-            onHeartbeat: { elapsed, isActive, idleSec in
-                let fakeProgress = min(0.88, 0.25 + Double(elapsed) / (Double(elapsed) + 30.0) * 0.63)
-                if isActive {
-                    progress(fakeProgress, "LibreOffice 转换中 · 已耗时 \(elapsed)s（引擎活跃）")
-                } else {
-                    progress(fakeProgress, "LibreOffice 等待响应 · \(idleSec)s / \(Int(stallLimitSeconds))s")
-                }
-            }
-        )
-        let expected = outDir.appendingPathComponent(sourceURL.deletingPathExtension().lastPathComponent + ".pdf")
-        guard res.exitCode == 0, fm.fileExists(atPath: expected.path) else {
-            throw ConversionError.engineUnavailable("LibreOffice 转换未返回输出")
+        var args = [
+            "-env:UserInstallation=\(profileDir.absoluteString)",
+            "--headless", "--nologo", "--nofirststartwizard"
+        ]
+        if let filter = inputFilter {
+            args.append("--infilter=\(filter)")
         }
-        try OutputPathResolver.commitStagedFile(expected, to: destinationURL)
-    }
-
-    private func runLibreOfficePDFToWord(
-        sofficePath: String,
-        sourceURL: URL,
-        destinationURL: URL,
-        cancellationToken: CancellationToken,
-        progress: @escaping ProgressHandler
-    ) throws {
-        let fm = FileManager.default
-        let tempDir = fm.temporaryDirectory.appendingPathComponent("HaloLO_\(UUID().uuidString)", isDirectory: true)
-        defer { try? fm.removeItem(at: tempDir) }
-        let outDir = tempDir.appendingPathComponent("out", isDirectory: true)
-        let profileDir = tempDir.appendingPathComponent("lo_profile", isDirectory: true)
-        try fm.createDirectory(at: outDir, withIntermediateDirectories: true, attributes: nil)
-        try fm.createDirectory(at: profileDir, withIntermediateDirectories: true, attributes: nil)
-
-        let stallLimitSeconds: TimeInterval = 60.0
-        progress(0.20, "LibreOffice 无头重排 PDF 中（活跃自动续期）...")
+        args.append(contentsOf: ["--convert-to", targetFormat, "--outdir", outDir.path, sourceURL.path])
 
         let res = try SafeProcessRunner.runWithWatchdog(
             executablePath: sofficePath,
-            arguments: [
-                "-env:UserInstallation=\(profileDir.absoluteString)",
-                "--headless", "--nologo", "--nofirststartwizard",
-                "--infilter=writer_pdf_import",
-                "--convert-to", "docx",
-                "--outdir", outDir.path,
-                sourceURL.path
-            ],
+            arguments: args,
             watchDirectory: outDir,
             sampleInterval: 2.0,
             stallTimeoutSeconds: stallLimitSeconds,
@@ -802,15 +774,15 @@ public final class DocumentConverter: FileConverter {
             onHeartbeat: { elapsed, isActive, idleSec in
                 let fakeProgress = min(0.88, 0.25 + Double(elapsed) / (Double(elapsed) + 30.0) * 0.63)
                 if isActive {
-                    progress(fakeProgress, "LibreOffice 重排 PDF 中 · 已耗时 \(elapsed)s（引擎活跃）")
+                    progress(fakeProgress, "\(activeLabel) · 已耗时 \(elapsed)s（引擎活跃）")
                 } else {
                     progress(fakeProgress, "LibreOffice 等待响应 · \(idleSec)s / \(Int(stallLimitSeconds))s")
                 }
             }
         )
-        let expected = outDir.appendingPathComponent(sourceURL.deletingPathExtension().lastPathComponent + ".docx")
+        let expected = outDir.appendingPathComponent(sourceURL.deletingPathExtension().lastPathComponent + ".\(targetFormat)")
         guard res.exitCode == 0, fm.fileExists(atPath: expected.path) else {
-            throw ConversionError.engineUnavailable("LibreOffice PDF → Word 未返回输出")
+            throw ConversionError.engineUnavailable("LibreOffice 转换（\(targetFormat.uppercased())）未返回输出")
         }
         try OutputPathResolver.commitStagedFile(expected, to: destinationURL)
     }

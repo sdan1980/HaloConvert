@@ -1,5 +1,19 @@
 # Changelog / 更新日志
 
+## [v1.0.1] - 2026-12-07
+
+### English
+- **Stability & Security Hardening (Full Codebase Audit Remediation)**:
+  - **PDF Watermark Cleaner**: Fixed nested `q ... Q` depth tracking to prevent outer graphics blocks from wiping page body text; fixed inline `/ExtGState` parsing for both nested `<<` dictionaries and `/CA 1 /ca 0.2` key ordering; added overflow-safe image dimension checks and CRLF (`\r\n`) dictionary scanning; switched `CGContext` pixel buffers to self-managed `data: nil` to eliminate `-O` pointer-lifetime UB in JPEG (`DCTDecode`) cleaning and raster table detection; hoisted all 13 regex patterns to static constants and eliminated redundant pass-1 stream copies.
+  - **Concurrency, Process Control & Memory Safety**: Made `ConverterRegistry` task startup and `runningGroup.enter()` atomic under `tokenLock`; unified `SafeProcessRunner.run` and `runWithWatchdog` onto a shared `spawnProcess()` path with instant `pipeDrain.abort()` on cancel; wrapped all `PDFKit` operations under `PDFUtilities.withPDFKitLock`; prevented `DocxNativeEngine.parseDocx` >50 MB Zip Bombs from falling back to `textutil`; fixed `renderRichDocumentToPDF` timeout `defer` race; added `OutputPathResolver.confirmOutputDirectory(_:)` and `HaloWordTemp` stale-temp cleanup; fixed `ProgressHUDController` zombie task resurrection and concurrent banner overwrite.
+  - **Word / Video / Radial UI Polish & Performance**: Extended Microsoft Word PDF→Word open polling (`openPollLoops = 720`) to match large-file reflow timeouts; fixed `FinderSelectionReader` background query budget forwarding; made single-file curved arc text layout $O(N)$ and cached it in `RadialMenuViewModel`; deduplicated frosted-glass surfaces (`GlassSurface`), LibreOffice runners, OpenXML packaging, and FFmpeg argument builders; kept FFmpeg stall countdown visible mid-progress; added cancellation token propagation to `wordToText` / `mdToImage` and avoided double-opening PDFs in `toImages`; fixed live bilingual refresh for main menu & Preferences title, relative time (`< 60s`), `LibreOffice` status pill, `12pt` drag subtitle, and expanded CI `XCTest` & local regression coverage.
+
+### 简体中文
+- **全仓深度审计修复与系统稳定性加固**：
+  - **PDF 三层去水印引擎**：修复嵌套 `q ... Q` 深度追踪防止外层块误清正文；修复内联 `/ExtGState` 在嵌套字典与 `/CA 1 /ca 0.2` 键序下的漏检；补齐超大宽高整数防溢出与 Windows PDF `\r\n`（CRLF）字典扫描；将 JPEG（`DCTDecode`）清洗与光栅表格检测的 `CGContext` 改为系统托管缓冲（`data: nil`）杜绝 `-O` 悬垂指针；全部 13 个正则提升为静态常量并消除 Pass 1 冗余流拷贝。
+  - **并发控制、子进程与内存安全**：`ConverterRegistry` 将任务启动与 `runningGroup.enter()` 合并为 `tokenLock` 内原子操作；合并 `SafeProcessRunner.run` 与 `runWithWatchdog` 统一进程管理与取消即刻 `pipeDrain.abort()`；补全 `PDFKit` 全局串行锁；`DocxNativeEngine.parseDocx` 对 >50 MB Zip Bomb 落盘前/后均直接拒绝不再回落 `textutil`；修复 `renderRichDocumentToPDF` 超时后 `defer` 删写竞态；新增 `confirmOutputDirectory(_:)` 与 `HaloWordTemp` 残留清扫；修复 `ProgressHUDController` 幽灵任务复活与并发进度冲掉失败横幅。
+  - **体验打磨、性能优化与测试补强**：放宽 Word 打开大 PDF 重排轮询至 180 秒；修复 Finder 后台选区查询预算透传；单文件弯弧排字优化为 $O(N)$ 并缓存于 `RadialMenuViewModel`；统一毛玻璃底座 `GlassSurface`、LibreOffice 转换器、OpenXML 封装与 FFmpeg 参数构建；FFmpeg 已有进度时遇卡顿保持倒计时可见；补齐 `wordToText`/`mdToImage` 取消令牌与 `PDF` 转图单次打开复用；修复语言热切换刷新主菜单/设置窗口标题、`< 60s` 相对时间、LibreOffice 状态胶囊与 `12pt` 文案；大幅补齐 CI `XCTest` 与本地自动化回归测试。
+
 ## [v1.0.0] - 2026-12-05
 
 ### English

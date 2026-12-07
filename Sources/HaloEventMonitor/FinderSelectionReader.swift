@@ -148,9 +148,14 @@ public enum FinderSelectionReader {
         return FinderClickProbe(clickedURL: nil, shouldIntercept: false)
     }
 
-    /// 兼容旧签名：返回光标下方的 Finder 文件 URL
+    /// 兼容旧签名：返回光标下方的 Finder 文件 URL（透传超时预算，避免后台 120ms 兜底被默认 35ms 截断）
     public static func finderFileURL(atCGPoint cgPoint: CGPoint, messagingTimeout: Float = 0.08) -> URL? {
-        probeFinderClick(atCGPoint: cgPoint, messagingTimeout: messagingTimeout).clickedURL
+        let budget = max(0.035, TimeInterval(messagingTimeout) * 2.5)
+        return probeFinderClick(
+            atCGPoint: cgPoint,
+            messagingTimeout: messagingTimeout,
+            totalBudgetSeconds: budget
+        ).clickedURL
     }
 
     private static func elementRole(_ element: AXUIElement) -> String? {

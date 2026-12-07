@@ -20,7 +20,7 @@ public enum PDFToDocxNativeEngine {
         cancellationToken: CancellationToken,
         progress: @escaping ProgressHandler
     ) throws -> String {
-        let pageCount = document.pageCount
+        let pageCount = PDFUtilities.withPDFKitLock { document.pageCount }
         guard pageCount > 0 else {
             throw ConversionError.invalidInput("PDF 文件页数为 0")
         }
@@ -33,7 +33,7 @@ public enum PDFToDocxNativeEngine {
             try cancellationToken.throwIfCancelled()
             try autoreleasepool {
                 progress(Double(idx) / Double(pageCount) * 0.85, "结构化解析第 \(idx + 1)/\(pageCount) 页版面与表格...")
-                guard let page = document.page(at: idx) else { return }
+                guard let page = PDFUtilities.withPDFKitLock({ document.page(at: idx) }) else { return }
                 let (pageElements, tableCount, usedOCR) = try extractPageElements(
                     page: page,
                     isFirstPage: idx == 0,
@@ -223,7 +223,7 @@ public enum PDFToDocxNativeEngine {
     }
 
     private static func visualTransform(for page: PDFPage, visualSize: CGSize) -> CGAffineTransform {
-        let toBottomLeft = page.transform(for: .cropBox)
+        let toBottomLeft = PDFUtilities.withPDFKitLock { page.transform(for: .cropBox) }
         let flipY = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: visualSize.height)
         return toBottomLeft.concatenating(flipY)
     }
@@ -231,9 +231,11 @@ public enum PDFToDocxNativeEngine {
     // MARK: - 基于 PDFSelection 的零错位文本与水印过滤
 
     private static func extractVectorLineRuns(page: PDFPage, pdfToVisual: CGAffineTransform) -> [TextRun] {
-        let cropBounds = page.bounds(for: .cropBox)
-        guard let pageSelection = page.selection(for: cropBounds) else { return [] }
-        return extractCleanRuns(from: pageSelection, on: page, pdfToVisual: pdfToVisual)
+        PDFUtilities.withPDFKitLock {
+            let cropBounds = page.bounds(for: .cropBox)
+            guard let pageSelection = page.selection(for: cropBounds) else { return [] }
+            return extractCleanRuns(from: pageSelection, on: page, pdfToVisual: pdfToVisual)
+        }
     }
 
     /// 针对单个表格单元格矩形精确裁剪内部文本（100% 不串格、过滤斜向/浅灰水印）
@@ -248,8 +250,10 @@ public enum PDFToDocxNativeEngine {
         let insetY = min(1.5, visualCellRect.height * 0.08)
         let queryVis = visualCellRect.insetBy(dx: insetX, dy: insetY)
         let queryPDF = queryVis.applying(visualToPDF).standardized
-        guard let sel = page.selection(for: queryPDF) else { return [] }
-        return extractCleanRuns(from: sel, on: page, pdfToVisual: pdfToVisual)
+        return PDFUtilities.withPDFKitLock {
+            guard let sel = page.selection(for: queryPDF) else { return [] }
+            return extractCleanRuns(from: sel, on: page, pdfToVisual: pdfToVisual)
+        }
     }
 
     private static func extractCleanRuns(
@@ -366,20 +370,20 @@ public enum PDFToDocxNativeEngine {
         let targetW = min(900, image.width)
         let scale = CGFloat(targetW) / CGFloat(max(1, image.width))
         let targetH = max(1, Int((CGFloat(image.height) * scale).rounded()))
-        var pixels = [UInt8](repeating: 255, count: targetW * targetH)
         let colorSpace = CGColorSpaceCreateDeviceGray()
         guard let ctx = CGContext(
-            data: &pixels,
+            data: nil,
             width: targetW,
             height: targetH,
             bitsPerComponent: 8,
             bytesPerRow: targetW,
             space: colorSpace,
             bitmapInfo: CGImageAlphaInfo.none.rawValue
-        ) else {
+        ), let ctxData = ctx.data else {
             return ([], [])
         }
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+        let pixels = Array(UnsafeBufferPointer(start: ctxData.assumingMemoryBound(to: UInt8.self), count: targetW * targetH))
 
         let pxToPtX = visualSize.width / CGFloat(targetW)
         let pxToPtY = visualSize.height / CGFloat(targetH)
@@ -722,21 +726,25 @@ public enum PDFToDocxNativeEngine {
         return results.sorted { $0.bounds.minY < $1.bounds.minY }
     }
 
-    private static func formatCellLines(_ runs: [TextRun]) -> [String] {
+    private static func groupRunsByVisualLine(_ runs: [TextRun]) -> [[TextRun]] {
         guard !runs.isEmpty else { return [] }
         // 严格弱序排序（按 midY 升序）再按行容差聚类，杜绝非传递比较器乱序
         let byY = runs.sorted { $0.rect.midY < $1.rect.midY }
-        var rows: [[TextRun]] = []
+        var lines: [[TextRun]] = []
         for r in byY {
-            if let lastIdx = rows.indices.last,
-               let rep = rows[lastIdx].first,
+            if let lastIdx = lines.indices.last,
+               let rep = lines[lastIdx].first,
                abs(r.rect.midY - rep.rect.midY) <= max(4.0, min(r.rect.height, rep.rect.height) * 0.55) {
-                rows[lastIdx].append(r)
+                lines[lastIdx].append(r)
             } else {
-                rows.append([r])
+                lines.append([r])
             }
         }
-        return rows.map { line in
+        return lines
+    }
+
+    private static func formatCellLines(_ runs: [TextRun]) -> [String] {
+        groupRunsByVisualLine(runs).map { line in
             line.sorted { $0.rect.minX < $1.rect.minX }
                 .map { $0.text }
                 .joined(separator: " ")
@@ -762,20 +770,7 @@ public enum PDFToDocxNativeEngine {
         _ runs: [TextRun],
         pageWidth: CGFloat
     ) -> [(y: CGFloat, para: DocxNativeEngine.DocxParagraph)] {
-        guard !runs.isEmpty else { return [] }
-        let byY = runs.sorted { $0.rect.midY < $1.rect.midY }
-        var lines: [[TextRun]] = []
-        for r in byY {
-            if let lastIdx = lines.indices.last,
-               let rep = lines[lastIdx].first,
-               abs(r.rect.midY - rep.rect.midY) <= max(4.0, min(r.rect.height, rep.rect.height) * 0.55) {
-                lines[lastIdx].append(r)
-            } else {
-                lines.append([r])
-            }
-        }
-
-        return lines.map { line in
+        return groupRunsByVisualLine(runs).map { line in
             let ordered = line.sorted { $0.rect.minX < $1.rect.minX }
             let text = ordered.map { $0.text }.joined(separator: " ")
             let minY = ordered.map { $0.rect.minY }.min() ?? 0
@@ -884,7 +879,6 @@ private final class PDFVectorGeometryScanner {
         var hSegments: [PDFToDocxNativeEngine.HSegment] = []
         var vSegments: [PDFToDocxNativeEngine.VSegment] = []
         var filledBoxes: [PDFToDocxNativeEngine.FilledBox] = []
-        var rotatedTextPoints: [CGPoint] = []
     }
 
     private struct GraphicState {
@@ -897,11 +891,12 @@ private final class PDFVectorGeometryScanner {
 
     private static let maxSegmentsPerPage = 6000
     private static let maxFilledBoxesPerPage = 2000
+    // 算子回调表本身无状态（所有回调仅通过 info 指针读写各自 scannerObj），全局复用避免每页/每个嵌套 Form XObject 重复构造
+    private static let sharedOperatorTable: CGPDFOperatorTableRef = makeOperatorTable()
 
     private let pdfToVisual: CGAffineTransform
     private var state = GraphicState()
     private var stateStack: [GraphicState] = []
-    private var textMatrix: CGAffineTransform = .identity
     private var currentSubpath: [CGPoint] = []
     private var subpaths: [[CGPoint]] = []
     private var pendingRects: [CGRect] = []
@@ -915,7 +910,7 @@ private final class PDFVectorGeometryScanner {
     }
 
     static func scan(page: PDFPage, pdfToVisual: CGAffineTransform) -> ScanResult {
-        guard let pageRef = page.pageRef else { return ScanResult() }
+        guard let pageRef = PDFUtilities.withPDFKitLock({ page.pageRef }) else { return ScanResult() }
         let scannerObj = PDFVectorGeometryScanner(pdfToVisual: pdfToVisual)
         if let dict = pageRef.dictionary {
             var resDict: CGPDFDictionaryRef?
@@ -924,16 +919,14 @@ private final class PDFVectorGeometryScanner {
             }
         }
 
-        let opTable = makeOperatorTable()
         let contentStream = CGPDFContentStreamCreateWithPage(pageRef)
         scannerObj.contentStreamStack.append(contentStream)
         let infoPtr = Unmanaged.passUnretained(scannerObj).toOpaque()
-        let scanner = CGPDFScannerCreate(contentStream, opTable, infoPtr)
+        let scanner = CGPDFScannerCreate(contentStream, Self.sharedOperatorTable, infoPtr)
         CGPDFScannerScan(scanner)
         CGPDFScannerRelease(scanner)
         _ = scannerObj.contentStreamStack.popLast()
         CGPDFContentStreamRelease(contentStream)
-        CGPDFOperatorTableRelease(opTable)
         return scannerObj.result
     }
 
@@ -1280,15 +1273,13 @@ private final class PDFVectorGeometryScanner {
         }
 
         guard let parentStream = contentStreamStack.last else { return }
-        let childTable = PDFVectorGeometryScanner.makeOperatorTable()
         let childStream = CGPDFContentStreamCreateWithStream(formStream, formDict, parentStream)
         contentStreamStack.append(childStream)
         let infoPtr = Unmanaged.passUnretained(self).toOpaque()
-        let childScanner = CGPDFScannerCreate(childStream, childTable, infoPtr)
+        let childScanner = CGPDFScannerCreate(childStream, Self.sharedOperatorTable, infoPtr)
         CGPDFScannerScan(childScanner)
         CGPDFScannerRelease(childScanner)
         _ = contentStreamStack.popLast()
         CGPDFContentStreamRelease(childStream)
-        CGPDFOperatorTableRelease(childTable)
     }
 }
